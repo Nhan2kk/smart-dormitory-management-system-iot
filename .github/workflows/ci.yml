@@ -1,24 +1,66 @@
-name: IoT CI
+name: Deploy IoT
 
 on:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: iot-production
+  cancel-in-progress: false
+
 jobs:
-  test:
+  deploy:
+    name: Trien khai IoT
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - name: Trien khai len Google Compute Engine
+        uses: appleboy/ssh-action@v1.2.5
         with:
-          distribution: temurin
-          java-version: "21"
-          cache: maven
-      - name: Kiểm tra và đóng gói
-        run: mvn --batch-mode --no-transfer-progress verify
+          host: ${{ secrets.GCP_VM_HOST }}
+          username: ${{ secrets.GCP_VM_USER }}
+          key: ${{ secrets.GCP_VM_SSH_KEY }}
+          script_stop: true
+          command_timeout: 20m
+          script: |
+            set -eu
+            exec 9>/tmp/sdms-deploy.lock
+            flock -w 900 9 || { echo "Khong the lay khoa trien khai."; exit 1; }
+
+            IOT_DIR=/opt/sdms/smart-dormitory-management-system-iot
+            COMPOSE_FILE=deploy/compose.stack.yml
+
+            cd "$IOT_DIR"
+            git pull --ff-only origin main
+
+            if sudo docker image inspect sdms-iot:latest >/dev/null 2>&1; then
+              sudo docker tag sdms-iot:latest sdms-iot:rollback
+            fi
+
+            sudo docker compose -f "$COMPOSE_FILE" config --quiet
+            sudo docker compose -f "$COMPOSE_FILE" build iot-service
+            sudo docker compose -f "$COMPOSE_FILE" up -d --no-deps --force-recreate iot-service
+
+            for attempt in $(seq 1 30); do
+              if curl --fail --silent --request POST \
+                http://127.0.0.1:8081/api/sdms/v1/health/live >/tmp/sdms-iot-health.json; then
+                cat /tmp/sdms-iot-health.json
+                echo "IoT da san sang."
+                sudo docker image prune -f
+                exit 0
+              fi
+              sleep 5
+            done
+
+            echo "IoT khong san sang sau khi trien khai."
+            sudo docker compose -f "$COMPOSE_FILE" logs --tail=200 iot-service
+            if sudo docker image inspect sdms-iot:rollback >/dev/null 2>&1; then
+              sudo docker tag sdms-iot:rollback sdms-iot:latest
+              sudo docker compose -f "$COMPOSE_FILE" up -d --no-deps --force-recreate iot-service
+              echo "Da rollback IoT ve image truoc."
+            fi
+            exit 1
