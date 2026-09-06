@@ -1,0 +1,94 @@
+name: sdms
+
+services:
+  backend:
+    build:
+      context: ../../smart-dormitory-management-system-server
+      dockerfile: Dockerfile
+    image: sdms-backend:latest
+    env_file:
+      - ${BACKEND_ENV_FILE:-../../smart-dormitory-management-system-server/.env.production}
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      AI_SERVICE_BASE_URL: http://ai-service:8000
+      IOT_SERVICE_BASE_URL: http://iot-service:8081
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      ai-service:
+        condition: service_healthy
+      iot-service:
+        condition: service_healthy
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 1g
+    cpus: 1.0
+    stop_grace_period: 30s
+    logging: &default-logging
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    networks:
+      - sdms-internal
+
+  ai-service:
+    build:
+      context: ../../smart-dormitory-management-system-ai
+      dockerfile: deploy/docker/Dockerfile
+    image: sdms-ai:latest
+    env_file:
+      - ${AI_ENV_FILE:-../../smart-dormitory-management-system-ai/.env}
+    ports:
+      - "127.0.0.1:8000:8000"
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 768m
+    cpus: 1.0
+    stop_grace_period: 30s
+    logging: *default-logging
+    networks:
+      - sdms-internal
+
+  iot-service:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: sdms-iot:latest
+    env_file:
+      - ${IOT_ENV_FILE:-../.env}
+    ports:
+      - "127.0.0.1:8081:8081"
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 384m
+    cpus: 0.5
+    stop_grace_period: 20s
+    logging: *default-logging
+    networks:
+      - sdms-internal
+
+networks:
+  sdms-internal:
+    driver: bridge
