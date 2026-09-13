@@ -10,7 +10,7 @@ services:
       - ${BACKEND_ENV_FILE:-../../smart-dormitory-management-system-server/.env.production}
     environment:
       SPRING_PROFILES_ACTIVE: prod
-      AI_SERVICE_BASE_URL: http://ai-service:8000
+      AI_SERVICE_URL: http://ai-service:8000/api/sdms/v1
       IOT_SERVICE_BASE_URL: http://iot-service:8081
     ports:
       - "127.0.0.1:8080:8080"
