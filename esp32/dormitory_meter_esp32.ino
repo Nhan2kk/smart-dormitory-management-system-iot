@@ -19,7 +19,7 @@ const char* API_URL           = "https://sdms-server.duckdns.org/api/sdms/v1/iot
 const char* DEVICE_SECRET_KEY = "sdms-iot-secret-device-key-1";
 
 const char* DEVICE_ID         = "ESP32_IOT_01";
-const char* ROOM_CODE         = "ROOM_01";
+const char* ROOM_CODE         = "A101";
 const char* BUILDING_CODE     = "A";
 const int   FLOOR_NUMBER      = 1;
 const int   OCCUPANTS_COUNT   = 4;

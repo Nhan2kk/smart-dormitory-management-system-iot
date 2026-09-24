@@ -25,16 +25,19 @@ public class TelemetryController {
     private final TelemetryService telemetryService;
     private final ElectricityHourlyReadingRepository electricityRepository;
     private final WaterHourlyReadingRepository waterRepository;
+    private final fit.se.smartdormitorymanagementsystemiot.service.RoomTelemetrySimulationService simulationService;
     private final String expectedDeviceKey;
 
     public TelemetryController(
             TelemetryService telemetryService,
             ElectricityHourlyReadingRepository electricityRepository,
             WaterHourlyReadingRepository waterRepository,
+            fit.se.smartdormitorymanagementsystemiot.service.RoomTelemetrySimulationService simulationService,
             @org.springframework.beans.factory.annotation.Value("${app.iot.device-key}") String expectedDeviceKey) {
         this.telemetryService = telemetryService;
         this.electricityRepository = electricityRepository;
         this.waterRepository = waterRepository;
+        this.simulationService = simulationService;
         this.expectedDeviceKey = expectedDeviceKey;
     }
 
@@ -107,5 +110,24 @@ public class TelemetryController {
             @RequestBody(required = false) fit.se.smartdormitorymanagementsystemiot.dto.UtilityFilterRequest filter) {
         String code = roomCode != null ? roomCode : (filter != null ? filter.getRoomCode() : "ROOM_01");
         return ResponseEntity.ok(telemetryService.getRoomDetail(code));
+    }
+
+    @PostMapping("/simulate/seed")
+    public ResponseEntity<Map<String, Object>> seedSimulatedData(
+            @RequestBody(required = false) Map<String, Object> body) {
+        int hours = 48;
+        if (body != null && body.containsKey("hours")) {
+            try {
+                hours = Integer.parseInt(String.valueOf(body.get("hours")));
+            } catch (Exception ignored) {
+            }
+        }
+        int count = simulationService.seedPastHoursData(hours);
+        return ResponseEntity.ok(Map.of(
+                "status", "SUCCESS",
+                "message", "Đã nạp thành công " + count + " bản ghi dữ liệu mô phỏng cho các phòng KTX.",
+                "hours", hours,
+                "roomsCount", fit.se.smartdormitorymanagementsystemiot.service.RoomTelemetrySimulationService.SIMULATED_ROOMS.size()
+        ));
     }
 }

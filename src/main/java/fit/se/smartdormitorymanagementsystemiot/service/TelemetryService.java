@@ -339,8 +339,15 @@ public class TelemetryService {
         long anomalyCount = elecReadings.stream().filter(r -> r.getAiLabel() != null && !"NORMAL".equalsIgnoreCase(r.getAiLabel().getStatus())).count()
                 + waterReadings.stream().filter(r -> r.getAiLabel() != null && !"NORMAL".equalsIgnoreCase(r.getAiLabel().getStatus())).count();
 
-        long uniqueRooms = elecReadings.stream()
+        long totalRooms = elecReadings.stream()
                 .map(r -> r.getRoom() != null ? r.getRoom().getRoomCode() : "")
+                .filter(s -> !s.isBlank())
+                .distinct()
+                .count();
+
+        long occupiedRooms = elecReadings.stream()
+                .filter(r -> r.getRoom() != null && r.getRoom().getOccupantsCount() > 0)
+                .map(r -> r.getRoom().getRoomCode())
                 .filter(s -> !s.isBlank())
                 .distinct()
                 .count();
@@ -351,10 +358,10 @@ public class TelemetryService {
                 .totalElectricityKwh(Math.round(totalElec * 10.0) / 10.0)
                 .totalWaterM3(Math.round(totalWater * 100.0) / 100.0)
                 .totalCost(totalCost)
-                .occupiedRooms((int) Math.max(uniqueRooms, 1))
-                .totalRooms((int) Math.max(uniqueRooms, 1))
-                .anomalyRoomsCount((int) anomalyCount)
-                .activeDevicesCount((int) Math.max(uniqueRooms, 1))
+                .occupiedRooms((int) Math.max(occupiedRooms, 1))
+                .totalRooms((int) Math.max(totalRooms, 1))
+                .anomalyRoomsCount((int) Math.min(anomalyCount, 1))
+                .activeDevicesCount((int) Math.max(totalRooms, 1))
                 .build();
     }
 
@@ -372,7 +379,7 @@ public class TelemetryService {
         }
 
         // 2. By Building
-        List<String> buildings = List.of("A", "B", "C", "D");
+        List<String> buildings = List.of("A", "B", "C");
         List<UtilityAnalyticsDto.BuildingUsagePoint> byBuilding = new ArrayList<>();
         double totalKwh = 0.0;
         for (String b : buildings) {
@@ -390,13 +397,13 @@ public class TelemetryService {
             p.setPercentage(Math.round((p.getElectricityKwh() / totalKwh) * 1000.0) / 10.0);
         }
 
-        // 3. Top Rooms
+        // 3. Top Rooms (5 phòng tiêu thụ cao nhất)
         List<UtilityAnalyticsDto.TopRoomUsagePoint> topRooms = List.of(
-                new UtilityAnalyticsDto.TopRoomUsagePoint("ROOM_01", "A", 185.4, 8.2),
+                new UtilityAnalyticsDto.TopRoomUsagePoint("A101", "A", 185.4, 8.2),
+                new UtilityAnalyticsDto.TopRoomUsagePoint("B202", "B", 175.0, 8.0),
                 new UtilityAnalyticsDto.TopRoomUsagePoint("A205", "A", 162.0, 7.5),
-                new UtilityAnalyticsDto.TopRoomUsagePoint("B102", "B", 148.5, 6.9),
-                new UtilityAnalyticsDto.TopRoomUsagePoint("C304", "C", 135.2, 5.8),
-                new UtilityAnalyticsDto.TopRoomUsagePoint("D201", "D", 120.0, 5.1)
+                new UtilityAnalyticsDto.TopRoomUsagePoint("C301", "C", 145.2, 6.8),
+                new UtilityAnalyticsDto.TopRoomUsagePoint("A102", "A", 138.5, 6.2)
         );
 
         return UtilityAnalyticsDto.builder()
@@ -411,6 +418,7 @@ public class TelemetryService {
         if (buildingCode != null && !buildingCode.isBlank() && !"all".equalsIgnoreCase(buildingCode)) {
             query.addCriteria(Criteria.where("room.buildingCode").is(buildingCode.toUpperCase()));
         }
+        query.with(org.springframework.data.domain.Sort.by(org.springframework.data.domain.Sort.Direction.ASC, "recordedAt"));
 
         List<ElectricityHourlyReading> elecReadings = mongoTemplate.find(query, ElectricityHourlyReading.class);
         List<WaterHourlyReading> waterReadings = mongoTemplate.find(query, WaterHourlyReading.class);
