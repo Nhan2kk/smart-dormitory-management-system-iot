@@ -89,8 +89,20 @@ public class RoomTelemetrySimulationService {
 
     @PostConstruct
     public void initSimulatedData() {
-        LOGGER.info("Kiểm tra và khởi tạo dữ liệu mô phỏng điện nước cho các phòng KTX...");
-        seedPastHoursData(48); // Sinh sẵn 48 giờ gần nhất
+        // Chạy bất đồng bộ trong background thread để Spring Boot khởi động xong và vượt qua Docker health check ngay lập tức
+        java.util.concurrent.CompletableFuture.runAsync(() -> {
+            try {
+                long currentCount = electricityRepository.count();
+                if (currentCount >= 50) {
+                    LOGGER.info("Dữ liệu mô phỏng điện nước đã tồn tại trong MongoDB ({} bản ghi). Bỏ qua seed ban đầu.", currentCount);
+                    return;
+                }
+                LOGGER.info("Bắt đầu nạp dữ liệu mô phỏng điện nước (48h) vào MongoDB dạng batch...");
+                seedPastHoursData(48);
+            } catch (Exception e) {
+                LOGGER.error("Lỗi khi khởi tạo dữ liệu mô phỏng: {}", e.getMessage(), e);
+            }
+        });
     }
 
     /**
@@ -106,11 +118,12 @@ public class RoomTelemetrySimulationService {
     }
 
     /**
-     * Nạp lịch sử nhiều giờ về trước (mặc định 48 giờ)
+     * Nạp lịch sử nhiều giờ về trước dạng Batch bulk insert vào MongoDB
      */
     public synchronized int seedPastHoursData(int hoursBack) {
         Instant nowHour = Instant.now().truncatedTo(ChronoUnit.HOURS);
-        int totalGenerated = 0;
+        List<ElectricityHourlyReading> elecBatch = new ArrayList<>();
+        List<WaterHourlyReading> waterBatch = new ArrayList<>();
 
         for (RoomSimDefinition roomDef : SIMULATED_ROOMS) {
             double runningElecKwh = roomDef.initialElecKwh;
@@ -125,13 +138,8 @@ public class RoomTelemetrySimulationService {
                 double hourWaterM3 = 0.0;
 
                 if (roomDef.isOccupied) {
-                    // Phòng CÓ sinh viên: Tính theo chu kỳ sinh hoạt trong ngày
                     hourElecKwh = calculateOccupiedElectricity(hourOfDay, roomDef.occupantsCount);
                     hourWaterM3 = calculateOccupiedWater(hourOfDay, roomDef.occupantsCount, roomDef.hasLeakAnomaly);
-                } else {
-                    // Phòng TRỐNG: Tiêu thụ bằng 0
-                    hourElecKwh = 0.0;
-                    hourWaterM3 = 0.0;
                 }
 
                 double startElec = runningElecKwh;
@@ -142,12 +150,20 @@ public class RoomTelemetrySimulationService {
                 runningWaterM3 = Math.round((runningWaterM3 + hourWaterM3) * 10000.0) / 10000.0;
                 double endWater = runningWaterM3;
 
-                saveSingleReading(roomDef, targetTime, zdt, startElec, endElec, hourElecKwh, startWater, endWater, hourWaterM3);
-                totalGenerated++;
+                elecBatch.add(buildElectricityDoc(roomDef, targetTime, zdt, startElec, endElec, hourElecKwh));
+                waterBatch.add(buildWaterDoc(roomDef, targetTime, zdt, startWater, endWater, hourWaterM3));
             }
         }
 
-        LOGGER.info("Đã hoàn tất nạp {} bản ghi telemetry mô phỏng cho {} phòng KTX.", totalGenerated, SIMULATED_ROOMS.size());
+        if (!elecBatch.isEmpty()) {
+            electricityRepository.saveAll(elecBatch);
+        }
+        if (!waterBatch.isEmpty()) {
+            waterRepository.saveAll(waterBatch);
+        }
+
+        int totalGenerated = elecBatch.size();
+        LOGGER.info("Đã hoàn tất nạp {} bản ghi telemetry mô phỏng dạng batch cho {} phòng KTX.", totalGenerated, SIMULATED_ROOMS.size());
         return totalGenerated;
     }
 
@@ -155,7 +171,6 @@ public class RoomTelemetrySimulationService {
         ZonedDateTime zdt = targetTime.atZone(VN_ZONE);
         int hourOfDay = zdt.getHour();
 
-        // Lấy chỉ số cuối cùng gần nhất
         double prevElec = electricityRepository.findFirstByRoom_RoomCodeOrderByRecordedAtDesc(roomDef.roomCode)
                 .map(r -> r.getMetrics().getEndKwh())
                 .orElse(roomDef.initialElecKwh);
@@ -175,16 +190,72 @@ public class RoomTelemetrySimulationService {
         double endElec = Math.round((prevElec + hourElecKwh) * 1000.0) / 1000.0;
         double endWater = Math.round((prevWater + hourWaterM3) * 10000.0) / 10000.0;
 
-        saveSingleReading(roomDef, targetTime, zdt, prevElec, endElec, hourElecKwh, prevWater, endWater, hourWaterM3);
+        electricityRepository.save(buildElectricityDoc(roomDef, targetTime, zdt, prevElec, endElec, hourElecKwh));
+        waterRepository.save(buildWaterDoc(roomDef, targetTime, zdt, prevWater, endWater, hourWaterM3));
     }
 
-    private void saveSingleReading(
+    private ElectricityHourlyReading buildElectricityDoc(
             RoomSimDefinition roomDef,
             Instant targetTime,
             ZonedDateTime zdt,
             double startElec,
             double endElec,
-            double consElecKwh,
+            double consElecKwh) {
+
+        int hourOfDay = zdt.getHour();
+        TimeContext timeContext = TimeContext.builder()
+                .hourOfDay(hourOfDay)
+                .dayOfWeek(zdt.getDayOfWeek().getValue())
+                .isWeekend(zdt.getDayOfWeek().getValue() >= 6)
+                .build();
+
+        RoomSnapshot roomSnapshot = RoomSnapshot.builder()
+                .roomId("room-" + roomDef.roomCode.toLowerCase())
+                .roomCode(roomDef.roomCode)
+                .buildingCode(roomDef.buildingCode)
+                .floor(roomDef.floor)
+                .occupantsCount(roomDef.occupantsCount)
+                .build();
+
+        String timeStr = zdt.format(HOUR_FORMATTER);
+        String elecId = "elec_" + roomDef.roomCode.toLowerCase() + "_" + timeStr;
+
+        double avgPowerW = consElecKwh > 0 ? (consElecKwh * 1000.0) : 0.0;
+        double peakPowerW = avgPowerW * (1.1 + (random.nextDouble() * 0.2));
+        double voltage = roomDef.isOccupied ? (222.0 + (random.nextDouble() * 3.0)) : 220.0;
+        double current = voltage > 0 ? (avgPowerW / voltage) : 0.0;
+
+        AnomalyMeta elecLabel = AnomalyMeta.builder()
+                .status("NORMAL")
+                .riskScore(0.0)
+                .note(roomDef.isOccupied ? "Tiêu thụ bình thường" : "Phòng trống - Không tiêu thụ điện")
+                .build();
+
+        return ElectricityHourlyReading.builder()
+                .id(elecId)
+                .deviceId("SIM_" + roomDef.roomCode)
+                .recordedAt(targetTime)
+                .room(roomSnapshot)
+                .metrics(ElectricityHourlyReading.ElectricityMetrics.builder()
+                        .startKwh(startElec)
+                        .endKwh(endElec)
+                        .consumptionKwh(consElecKwh)
+                        .peakPowerW(Math.round(peakPowerW * 10.0) / 10.0)
+                        .avgPowerW(Math.round(avgPowerW * 10.0) / 10.0)
+                        .minVoltageV(Math.round(voltage * 10.0) / 10.0)
+                        .avgVoltageV(Math.round(voltage * 10.0) / 10.0)
+                        .maxCurrentA(Math.round(current * 100.0) / 100.0)
+                        .build())
+                .context(timeContext)
+                .aiLabel(elecLabel)
+                .createdAt(Instant.now())
+                .build();
+    }
+
+    private WaterHourlyReading buildWaterDoc(
+            RoomSimDefinition roomDef,
+            Instant targetTime,
+            ZonedDateTime zdt,
             double startWater,
             double endWater,
             double consWaterM3) {
@@ -205,44 +276,8 @@ public class RoomTelemetrySimulationService {
                 .build();
 
         String timeStr = zdt.format(HOUR_FORMATTER);
-        String elecId = "elec_" + roomDef.roomCode.toLowerCase() + "_" + timeStr;
         String waterId = "water_" + roomDef.roomCode.toLowerCase() + "_" + timeStr;
 
-        // Xây dựng bản ghi Điện
-        double avgPowerW = consElecKwh > 0 ? (consElecKwh * 1000.0) : 0.0;
-        double peakPowerW = avgPowerW * (1.1 + (random.nextDouble() * 0.2));
-        double voltage = roomDef.isOccupied ? (222.0 + (random.nextDouble() * 3.0)) : 220.0;
-        double current = voltage > 0 ? (avgPowerW / voltage) : 0.0;
-
-        AnomalyMeta elecLabel = AnomalyMeta.builder()
-                .status("NORMAL")
-                .riskScore(0.0)
-                .note(roomDef.isOccupied ? "Tiêu thụ bình thường" : "Phòng trống - Không tiêu thụ điện")
-                .build();
-
-        ElectricityHourlyReading elecDoc = ElectricityHourlyReading.builder()
-                .id(elecId)
-                .deviceId("SIM_" + roomDef.roomCode)
-                .recordedAt(targetTime)
-                .room(roomSnapshot)
-                .metrics(ElectricityHourlyReading.ElectricityMetrics.builder()
-                        .startKwh(startElec)
-                        .endKwh(endElec)
-                        .consumptionKwh(consElecKwh)
-                        .peakPowerW(Math.round(peakPowerW * 10.0) / 10.0)
-                        .avgPowerW(Math.round(avgPowerW * 10.0) / 10.0)
-                        .minVoltageV(Math.round(voltage * 10.0) / 10.0)
-                        .avgVoltageV(Math.round(voltage * 10.0) / 10.0)
-                        .maxCurrentA(Math.round(current * 100.0) / 100.0)
-                        .build())
-                .context(timeContext)
-                .aiLabel(elecLabel)
-                .createdAt(Instant.now())
-                .build();
-
-        electricityRepository.save(elecDoc);
-
-        // Xây dựng bản ghi Nước
         double consLiters = Math.round(consWaterM3 * 1000.0 * 10.0) / 10.0;
         int activeMins = 0;
         double flowRateLpm = 0.0;
@@ -273,7 +308,7 @@ public class RoomTelemetrySimulationService {
                     .build();
         }
 
-        WaterHourlyReading waterDoc = WaterHourlyReading.builder()
+        return WaterHourlyReading.builder()
                 .id(waterId)
                 .deviceId("SIM_" + roomDef.roomCode)
                 .recordedAt(targetTime)
@@ -291,8 +326,6 @@ public class RoomTelemetrySimulationService {
                 .aiLabel(waterLabel)
                 .createdAt(Instant.now())
                 .build();
-
-        waterRepository.save(waterDoc);
     }
 
     private double calculateOccupiedElectricity(int hour, int occupants) {
