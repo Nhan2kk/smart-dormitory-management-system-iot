@@ -2,10 +2,12 @@ package fit.se.smartdormitorymanagementsystemiot.service;
 
 import fit.se.smartdormitorymanagementsystemiot.models.AnomalyMeta;
 import fit.se.smartdormitorymanagementsystemiot.models.ElectricityHourlyReading;
+import fit.se.smartdormitorymanagementsystemiot.models.HourlyTelemetryDocument;
 import fit.se.smartdormitorymanagementsystemiot.models.RoomSnapshot;
 import fit.se.smartdormitorymanagementsystemiot.models.TimeContext;
 import fit.se.smartdormitorymanagementsystemiot.models.WaterHourlyReading;
 import fit.se.smartdormitorymanagementsystemiot.repository.ElectricityHourlyReadingRepository;
+import fit.se.smartdormitorymanagementsystemiot.repository.HourlyTelemetryRepository;
 import fit.se.smartdormitorymanagementsystemiot.repository.WaterHourlyReadingRepository;
 import jakarta.annotation.PostConstruct;
 import java.time.Instant;
@@ -30,12 +32,18 @@ public class RoomTelemetrySimulationService {
 
     private final ElectricityHourlyReadingRepository electricityRepository;
     private final WaterHourlyReadingRepository waterRepository;
+    private final HourlyTelemetryRepository hourlyTelemetryRepository;
+    private final TelemetryRiskEvaluator telemetryRiskEvaluator;
 
     public RoomTelemetrySimulationService(
             ElectricityHourlyReadingRepository electricityRepository,
-            WaterHourlyReadingRepository waterRepository) {
+            WaterHourlyReadingRepository waterRepository,
+            HourlyTelemetryRepository hourlyTelemetryRepository,
+            TelemetryRiskEvaluator telemetryRiskEvaluator) {
         this.electricityRepository = electricityRepository;
         this.waterRepository = waterRepository;
+        this.hourlyTelemetryRepository = hourlyTelemetryRepository;
+        this.telemetryRiskEvaluator = telemetryRiskEvaluator;
     }
 
     public record RoomSimDefinition(
@@ -92,8 +100,8 @@ public class RoomTelemetrySimulationService {
         // Chạy bất đồng bộ trong background thread để Spring Boot khởi động xong và vượt qua Docker health check ngay lập tức
         java.util.concurrent.CompletableFuture.runAsync(() -> {
             try {
-                long currentCount = electricityRepository.count();
-                if (currentCount >= 50) {
+                long currentCount = hourlyTelemetryRepository.countByDataSource("SIMULATED");
+                if (currentCount > 0) {
                     LOGGER.info("Dữ liệu mô phỏng điện nước đã tồn tại trong MongoDB ({} bản ghi). Bỏ qua seed ban đầu.", currentCount);
                     return;
                 }
@@ -105,11 +113,9 @@ public class RoomTelemetrySimulationService {
         });
     }
 
-    /**
-     * Tự động chạy mỗi đầu giờ (phút thứ 2) để sinh số liệu giờ vừa qua cho các phòng mô phỏng
-     */
-    @Scheduled(cron = "0 2 * * * *")
-    public void generateScheduledHourlyTelemetry() {
+    /** Tạo dữ liệu cho giờ vừa hoàn tất tại mốc đầu giờ thực. */
+    @Scheduled(cron = "0 0 * * * *", zone = "Asia/Ho_Chi_Minh")
+    public synchronized void generateScheduledHourlyTelemetry() {
         LOGGER.info("Cron: Tự động cập nhật chỉ số điện nước theo giờ cho các phòng KTX...");
         Instant currentHour = Instant.now().truncatedTo(ChronoUnit.HOURS);
         for (RoomSimDefinition roomDef : SIMULATED_ROOMS) {
@@ -121,18 +127,23 @@ public class RoomTelemetrySimulationService {
      * Nạp lịch sử nhiều giờ về trước dạng Batch bulk insert vào MongoDB
      */
     public synchronized int seedPastHoursData(int hoursBack) {
+        if (hourlyTelemetryRepository.countByDataSource("SIMULATED") > 0) {
+            LOGGER.info("Skipping initial simulation seed because hourly simulated records already exist");
+            return 0;
+        }
         Instant nowHour = Instant.now().truncatedTo(ChronoUnit.HOURS);
         List<ElectricityHourlyReading> elecBatch = new ArrayList<>();
         List<WaterHourlyReading> waterBatch = new ArrayList<>();
+        List<HourlyTelemetryDocument> unifiedBatch = new ArrayList<>();
 
         for (RoomSimDefinition roomDef : SIMULATED_ROOMS) {
             double runningElecKwh = roomDef.initialElecKwh;
             double runningWaterM3 = roomDef.initialWaterM3;
 
-            for (int i = hoursBack; i >= 0; i--) {
+            for (int i = hoursBack - 1; i >= 0; i--) {
                 Instant targetTime = nowHour.minus(i, ChronoUnit.HOURS);
                 ZonedDateTime zdt = targetTime.atZone(VN_ZONE);
-                int hourOfDay = zdt.getHour();
+                int hourOfDay = targetTime.minus(1, ChronoUnit.HOURS).atZone(VN_ZONE).getHour();
 
                 double hourElecKwh = 0.0;
                 double hourWaterM3 = 0.0;
@@ -150,8 +161,13 @@ public class RoomTelemetrySimulationService {
                 runningWaterM3 = Math.round((runningWaterM3 + hourWaterM3) * 10000.0) / 10000.0;
                 double endWater = runningWaterM3;
 
-                elecBatch.add(buildElectricityDoc(roomDef, targetTime, zdt, startElec, endElec, hourElecKwh));
-                waterBatch.add(buildWaterDoc(roomDef, targetTime, zdt, startWater, endWater, hourWaterM3));
+                ElectricityHourlyReading elec = buildElectricityDoc(
+                        roomDef, targetTime, zdt, startElec, endElec, hourElecKwh);
+                WaterHourlyReading water = buildWaterDoc(
+                        roomDef, targetTime, zdt, startWater, endWater, hourWaterM3);
+                elecBatch.add(elec);
+                waterBatch.add(water);
+                unifiedBatch.add(buildUnifiedDocument(roomDef, targetTime, elec, water, "PROCESSED"));
             }
         }
 
@@ -161,6 +177,9 @@ public class RoomTelemetrySimulationService {
         if (!waterBatch.isEmpty()) {
             waterRepository.saveAll(waterBatch);
         }
+        if (!unifiedBatch.isEmpty()) {
+            hourlyTelemetryRepository.saveAll(unifiedBatch);
+        }
 
         int totalGenerated = elecBatch.size();
         LOGGER.info("Đã hoàn tất nạp {} bản ghi telemetry mô phỏng dạng batch cho {} phòng KTX.", totalGenerated, SIMULATED_ROOMS.size());
@@ -168,8 +187,12 @@ public class RoomTelemetrySimulationService {
     }
 
     private void generateRoomHourTelemetry(RoomSimDefinition roomDef, Instant targetTime) {
+        String hourKey = targetTime.atZone(VN_ZONE).format(HOUR_FORMATTER);
+        if (hourlyTelemetryRepository.existsById("SIM_" + roomDef.roomCode + "_" + hourKey)) {
+            return;
+        }
         ZonedDateTime zdt = targetTime.atZone(VN_ZONE);
-        int hourOfDay = zdt.getHour();
+        int hourOfDay = targetTime.minus(1, ChronoUnit.HOURS).atZone(VN_ZONE).getHour();
 
         double prevElec = electricityRepository.findFirstByRoom_RoomCodeOrderByRecordedAtDesc(roomDef.roomCode)
                 .map(r -> r.getMetrics().getEndKwh())
@@ -190,8 +213,82 @@ public class RoomTelemetrySimulationService {
         double endElec = Math.round((prevElec + hourElecKwh) * 1000.0) / 1000.0;
         double endWater = Math.round((prevWater + hourWaterM3) * 10000.0) / 10000.0;
 
-        electricityRepository.save(buildElectricityDoc(roomDef, targetTime, zdt, prevElec, endElec, hourElecKwh));
-        waterRepository.save(buildWaterDoc(roomDef, targetTime, zdt, prevWater, endWater, hourWaterM3));
+        ElectricityHourlyReading elec = buildElectricityDoc(
+                roomDef, targetTime, zdt, prevElec, endElec, hourElecKwh);
+        WaterHourlyReading water = buildWaterDoc(
+                roomDef, targetTime, zdt, prevWater, endWater, hourWaterM3);
+        electricityRepository.save(elec);
+        waterRepository.save(water);
+
+        HourlyTelemetryDocument unified = buildUnifiedDocument(roomDef, targetTime, elec, water, "PENDING");
+        if (!hourlyTelemetryRepository.existsById(unified.getId())) {
+            hourlyTelemetryRepository.save(unified);
+            telemetryRiskEvaluator.evaluateTelemetryRisk(unified);
+        }
+    }
+
+    private HourlyTelemetryDocument buildUnifiedDocument(
+            RoomSimDefinition roomDef,
+            Instant targetTime,
+            ElectricityHourlyReading elec,
+            WaterHourlyReading water,
+            String riskStatus) {
+        String hourKey = targetTime.atZone(VN_ZONE).format(HOUR_FORMATTER);
+        var em = elec.getMetrics();
+        var wm = water.getMetrics();
+        long activeSeconds = Math.round(wm.getActiveMinutes() * 60.0);
+        return HourlyTelemetryDocument.builder()
+                .id("SIM_" + roomDef.roomCode + "_" + hourKey)
+                .deviceId("SIM_" + roomDef.roomCode)
+                .roomCode(roomDef.roomCode)
+                .buildingCode(roomDef.buildingCode)
+                .floor(roomDef.floor)
+                .occupantsCount(roomDef.occupantsCount)
+                .dataSource("SIMULATED")
+                .timestamp(targetTime)
+                .hourKey(hourKey)
+                .schemaVersion("1.0.0")
+                .intervalStart(targetTime.minus(1, ChronoUnit.HOURS))
+                .intervalEnd(targetTime)
+                .receivedAt(Instant.now())
+                .firmwareVersion("simulator-1.0.0")
+                .activeSeconds(activeSeconds)
+                .sampleCount(60)
+                .sensorReadOk(true)
+                .isBackfill(!"PENDING".equals(riskStatus))
+                .electricity(HourlyTelemetryDocument.ElectricityReadingData.builder()
+                        .startKwh(em.getStartKwh())
+                        .endKwh(em.getEndKwh())
+                        .consumptionKwh(em.getConsumptionKwh())
+                        .peakPowerW(em.getPeakPowerW())
+                        .avgPowerW(em.getAvgPowerW())
+                        .minVoltageV(em.getMinVoltageV())
+                        .avgVoltageV(em.getAvgVoltageV())
+                        .maxCurrentA(em.getMaxCurrentA())
+                        .build())
+                .water(HourlyTelemetryDocument.WaterReadingData.builder()
+                        .startM3(wm.getStartM3())
+                        .endM3(wm.getEndM3())
+                        .consumptionM3(wm.getConsumptionM3())
+                        .consumptionLiters(wm.getConsumptionLiters())
+                        .activeMinutes((double) wm.getActiveMinutes())
+                        .activeSeconds(activeSeconds)
+                        .avgFlowRateLpm(wm.getAvgFlowRateLpm())
+                        .peakFlowRateLpm(wm.getPeakFlowRateLpm())
+                        .build())
+                .riskProcessing(HourlyTelemetryDocument.RiskProcessingData.builder()
+                        .status(riskStatus)
+                        .attemptCount(0)
+                        .nextAttemptAt("PENDING".equals(riskStatus) ? Instant.now() : null)
+                        .processedAt("PROCESSED".equals(riskStatus) ? Instant.now() : null)
+                        .incidentCreated(false)
+                        .reasons("PROCESSED".equals(riskStatus)
+                                ? List.of("Historical simulator seed; no realtime alert emitted")
+                                : List.of())
+                        .build())
+                .createdAt(Instant.now())
+                .updatedAt(Instant.now())
+                .build();
     }
 
     private ElectricityHourlyReading buildElectricityDoc(

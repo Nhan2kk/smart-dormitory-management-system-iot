@@ -65,7 +65,8 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ApiErrorResponse> handleUnexpected(
             Exception exception, HttpServletRequest request) {
-        LOGGER.error("Lỗi không mong muốn khi xử lý yêu cầu {}.", request.getRequestURI(), exception);
+        LOGGER.error("Lỗi không mong muốn khi xử lý yêu cầu {}: {}", request.getRequestURI(), exception.getMessage(), exception);
+        exception.printStackTrace();
         return response(
                 HttpStatus.INTERNAL_SERVER_ERROR,
                 "internal_server_error",

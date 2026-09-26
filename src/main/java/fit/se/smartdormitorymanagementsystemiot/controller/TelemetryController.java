@@ -26,6 +26,7 @@ public class TelemetryController {
     private final ElectricityHourlyReadingRepository electricityRepository;
     private final WaterHourlyReadingRepository waterRepository;
     private final fit.se.smartdormitorymanagementsystemiot.service.RoomTelemetrySimulationService simulationService;
+    private final fit.se.smartdormitorymanagementsystemiot.repository.AlertDeliveryRepository alertDeliveryRepository;
     private final String expectedDeviceKey;
 
     public TelemetryController(
@@ -33,11 +34,13 @@ public class TelemetryController {
             ElectricityHourlyReadingRepository electricityRepository,
             WaterHourlyReadingRepository waterRepository,
             fit.se.smartdormitorymanagementsystemiot.service.RoomTelemetrySimulationService simulationService,
+            fit.se.smartdormitorymanagementsystemiot.repository.AlertDeliveryRepository alertDeliveryRepository,
             @org.springframework.beans.factory.annotation.Value("${app.iot.device-key}") String expectedDeviceKey) {
         this.telemetryService = telemetryService;
         this.electricityRepository = electricityRepository;
         this.waterRepository = waterRepository;
         this.simulationService = simulationService;
+        this.alertDeliveryRepository = alertDeliveryRepository;
         this.expectedDeviceKey = expectedDeviceKey;
     }
 
@@ -108,8 +111,10 @@ public class TelemetryController {
     public ResponseEntity<fit.se.smartdormitorymanagementsystemiot.dto.UtilityRoomDetailDto> getRoomDetails(
             @PathVariable(required = false) String roomCode,
             @RequestBody(required = false) fit.se.smartdormitorymanagementsystemiot.dto.UtilityFilterRequest filter) {
-        String code = roomCode != null ? roomCode : (filter != null ? filter.getRoomCode() : "ROOM_01");
-        return ResponseEntity.ok(telemetryService.getRoomDetail(code));
+        String code = roomCode != null ? roomCode : (filter != null ? filter.getRoomCode() : null);
+        if (code == null || code.isBlank()) return ResponseEntity.badRequest().build();
+        var detail = telemetryService.getRoomDetail(code);
+        return detail != null ? ResponseEntity.ok(detail) : ResponseEntity.notFound().build();
     }
 
     @PostMapping("/simulate/seed")
@@ -128,6 +133,92 @@ public class TelemetryController {
                 "message", "Đã nạp thành công " + count + " bản ghi dữ liệu mô phỏng cho các phòng KTX.",
                 "hours", hours,
                 "roomsCount", fit.se.smartdormitorymanagementsystemiot.service.RoomTelemetrySimulationService.SIMULATED_ROOMS.size()
+        ));
+    }
+
+    @PostMapping("/emergency")
+    public ResponseEntity<Map<String, Object>> receiveEmergencyAlert(
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-Device-Key", required = false) String deviceKey,
+            @RequestBody Map<String, Object> payload) {
+
+        if (deviceKey == null || !deviceKey.equals(expectedDeviceKey)) {
+            return ResponseEntity.status(org.springframework.http.HttpStatus.UNAUTHORIZED)
+                    .body(Map.of("status", "ERROR", "message", "Khóa thiết bị X-Device-Key không hợp lệ hoặc bị thiếu."));
+        }
+
+        String deviceId = payload.get("deviceId") != null ? String.valueOf(payload.get("deviceId")) : "ESP32_IOT_01";
+        String roomCode = payload.get("roomCode") != null ? String.valueOf(payload.get("roomCode")).toUpperCase() : "A101";
+        String rawType = payload.get("type") != null ? String.valueOf(payload.get("type")) : "OVERLOAD";
+        String type = switch (rawType.toUpperCase()) {
+            case "OVERLOAD_DANGER", "POWER_OVERLOAD" -> "OVERLOAD";
+            case "WATER_LEAKAGE_CRITICAL", "NIGHT_WATER_LEAK" -> "LEAK_SUSPECTED";
+            default -> rawType.toUpperCase();
+        };
+        String severity = payload.get("severity") != null ? String.valueOf(payload.get("severity")) : "DANGER";
+        String message = payload.get("message") != null ? String.valueOf(payload.get("message")) : "Cắt điện khẩn cấp do quá tải";
+
+        String hourBucket = java.time.ZonedDateTime.now(java.time.ZoneId.of("Asia/Ho_Chi_Minh"))
+                .format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMddHH"));
+        String eventId = String.format("EVT-%s-%s-%s-%s", hourBucket, deviceId, roomCode, type);
+
+        if (alertDeliveryRepository.findByEventId(eventId).isPresent()) {
+            return ResponseEntity.ok(Map.of(
+                    "status", "SUCCESS",
+                    "message", "Sự kiện khẩn cấp đã được tiếp nhận trước đó",
+                    "eventId", eventId));
+        }
+
+        fit.se.smartdormitorymanagementsystemiot.models.AlertDeliveryDocument alertDoc =
+                fit.se.smartdormitorymanagementsystemiot.models.AlertDeliveryDocument.builder()
+                .id(eventId)
+                .eventId(eventId)
+                .deviceId(deviceId)
+                .roomCode(roomCode)
+                .dataSource("ESP32_IOT_01".equalsIgnoreCase(deviceId) ? "REAL" : "SIMULATED")
+                .detection(fit.se.smartdormitorymanagementsystemiot.models.AlertDeliveryDocument.DetectionData.builder()
+                        .type(type)
+                        .severity(severity)
+                        .riskScore(1.0)
+                        .ruleRisk(1.0)
+                        .mlElectricRisk(0.0)
+                        .mlWaterRisk(0.0)
+                        .detectedAt(java.time.Instant.now())
+                        .readingIds(java.util.Collections.emptyList())
+                        .reasons(java.util.Collections.singletonList(message))
+                        .modelVersion("emergency_direct")
+                        .build())
+                .delivery(fit.se.smartdormitorymanagementsystemiot.models.AlertDeliveryDocument.DeliveryData.builder()
+                        .status("PENDING")
+                        .attemptCount(0)
+                        .nextAttemptAt(java.time.Instant.now())
+                        .build())
+                .createdAt(java.time.Instant.now())
+                .updatedAt(java.time.Instant.now())
+                .build();
+
+        alertDeliveryRepository.save(alertDoc);
+
+        return ResponseEntity.ok(Map.of(
+                "status", "SUCCESS",
+                "message", "Đã tiếp nhận cảnh báo khẩn cấp và đưa vào hàng đợi thông báo outbox",
+                "eventId", eventId
+        ));
+    }
+
+    @PostMapping({"/heartbeat", "/ping"})
+    public ResponseEntity<Map<String, Object>> receiveHeartbeat(
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-Device-Key", required = false) String deviceKey,
+            @RequestBody(required = false) Map<String, Object> payload) {
+
+        if (deviceKey == null || !deviceKey.equals(expectedDeviceKey)) {
+            return ResponseEntity.status(org.springframework.http.HttpStatus.UNAUTHORIZED)
+                    .body(Map.of("status", "ERROR", "message", "Khóa thiết bị X-Device-Key không hợp lệ hoặc bị thiếu."));
+        }
+
+        return ResponseEntity.ok(Map.of(
+                "status", "OK",
+                "message", "Nhận heartbeat thành công",
+                "timestamp", java.time.Instant.now().toString()
         ));
     }
 }

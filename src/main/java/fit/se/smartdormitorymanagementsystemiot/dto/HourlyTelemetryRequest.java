@@ -2,6 +2,7 @@ package fit.se.smartdormitorymanagementsystemiot.dto;
 
 import jakarta.validation.constraints.NotBlank;
 import java.time.Instant;
+import java.util.List;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -16,12 +17,24 @@ public class HourlyTelemetryRequest {
     private String deviceId;
 
     private Instant timestamp;
+    private Instant intervalStart;
+    private Instant intervalEnd;
 
     private String roomId;
     private String roomCode;
     private String buildingCode;
     private Integer floor;
     private Integer occupantsCount;
+
+    private String schemaVersion;
+    private Long sequenceNumber;
+    private String firmwareVersion;
+    private Integer rssi;
+    private Long activeSeconds;
+    private Integer sampleCount;
+    private Boolean sensorReadOk;
+    private Boolean isBackfill;
+    private List<String> qualityFlags;
 
     private ElectricityPayload electricity;
     private WaterPayload water;
@@ -36,7 +49,6 @@ public class HourlyTelemetryRequest {
     private Double flowRate;
     private Double totalLiters;
 
-
     @Data
     @Builder
     @NoArgsConstructor
@@ -50,6 +62,8 @@ public class HourlyTelemetryRequest {
         private Double minVoltageV;
         private Double avgVoltageV;
         private Double maxCurrentA;
+        private Double powerFactor;
+        private Double frequency;
     }
 
     @Data
@@ -61,7 +75,8 @@ public class HourlyTelemetryRequest {
         private Double endM3;
         private Double consumptionM3;
         private Double consumptionLiters;
-        private Integer activeMinutes;
+        private Double activeMinutes;
+        private Long activeSeconds;
         private Double avgFlowRateLpm;
         private Double peakFlowRateLpm;
     }

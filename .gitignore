@@ -1,4 +1,5 @@
 target/
+esp32/secrets.h
 .idea/
 .vscode/
 *.iml
