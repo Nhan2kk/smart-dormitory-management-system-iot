@@ -11,6 +11,8 @@ import org.springframework.stereotype.Repository;
 public interface WaterHourlyReadingRepository extends MongoRepository<WaterHourlyReading, String> {
     List<WaterHourlyReading> findByRoom_RoomIdOrderByRecordedAtDesc(String roomId);
     List<WaterHourlyReading> findByRoom_RoomCodeOrderByRecordedAtDesc(String roomCode);
+    List<WaterHourlyReading> findByRoom_RoomCodeAndRecordedAtGreaterThanEqualAndRecordedAtLessThanOrderByRecordedAtAsc(
+            String roomCode, Instant from, Instant to);
     Optional<WaterHourlyReading> findFirstByRoom_RoomIdOrderByRecordedAtDesc(String roomId);
     Optional<WaterHourlyReading> findFirstByRoom_RoomCodeOrderByRecordedAtDesc(String roomCode);
     List<WaterHourlyReading> findByRoom_BuildingCodeAndRecordedAtBetween(String buildingCode, Instant from, Instant to);

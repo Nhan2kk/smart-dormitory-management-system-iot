@@ -10,6 +10,8 @@ import fit.se.smartdormitorymanagementsystemiot.service.TelemetryService;
 import jakarta.validation.Valid;
 import java.util.List;
 import java.util.Map;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -75,6 +77,33 @@ public class TelemetryController {
                 "roomCode", code.toUpperCase(),
                 "electricity", electricity.stream().limit(24).toList(),
                 "water", water.stream().limit(24).toList()
+        ));
+    }
+
+    @PostMapping("/rooms/monthly-usage")
+    public ResponseEntity<Map<String, Object>> getMonthlyRoomUsage(
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-Device-Key", required = false) String deviceKey,
+            @RequestBody fit.se.smartdormitorymanagementsystemiot.dto.UtilityFilterRequest filter) {
+        if (deviceKey == null || !deviceKey.equals(expectedDeviceKey)) {
+            return ResponseEntity.status(org.springframework.http.HttpStatus.UNAUTHORIZED).build();
+        }
+        if (filter == null || filter.getRoomCode() == null || filter.getRoomCode().isBlank()
+                || filter.getMonth() == null || filter.getYear() == null
+                || filter.getMonth() < 1 || filter.getMonth() > 12
+                || filter.getYear() < 2000 || filter.getYear() > 2100) {
+            return ResponseEntity.badRequest().build();
+        }
+        var zone = ZoneId.of("Asia/Ho_Chi_Minh");
+        // Hourly readings are stamped at interval end: 00:00 belongs to the previous day.
+        var from = LocalDate.of(filter.getYear(), filter.getMonth(), 1).atStartOfDay(zone).toInstant().plusMillis(1);
+        var to = LocalDate.of(filter.getYear(), filter.getMonth(), 1).plusMonths(1).atStartOfDay(zone).toInstant().plusMillis(1);
+        String roomCode = filter.getRoomCode().trim().toUpperCase(java.util.Locale.ROOT);
+        return ResponseEntity.ok(Map.of(
+                "roomCode", roomCode,
+                "electricityUnitPrice", TelemetryService.ELECTRICITY_UNIT_PRICE,
+                "waterUnitPrice", TelemetryService.WATER_UNIT_PRICE,
+                "electricity", electricityRepository.findByRoom_RoomCodeAndRecordedAtGreaterThanEqualAndRecordedAtLessThanOrderByRecordedAtAsc(roomCode, from, to),
+                "water", waterRepository.findByRoom_RoomCodeAndRecordedAtGreaterThanEqualAndRecordedAtLessThanOrderByRecordedAtAsc(roomCode, from, to)
         ));
     }
 
