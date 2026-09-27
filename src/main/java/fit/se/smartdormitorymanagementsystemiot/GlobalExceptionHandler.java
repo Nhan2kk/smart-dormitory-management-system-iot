@@ -65,6 +65,11 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ApiErrorResponse> handleUnexpected(
             Exception exception, HttpServletRequest request) {
+        if (isClientAbort(exception)) {
+            LOGGER.debug("Client ngắt kết nối (Broken pipe / ClientAbort) khi gọi {}: {}", request.getRequestURI(), exception.getMessage());
+            return null;
+        }
+
         LOGGER.error("Lỗi không mong muốn khi xử lý yêu cầu {}: {}", request.getRequestURI(), exception.getMessage(), exception);
         exception.printStackTrace();
         return response(
@@ -72,6 +77,20 @@ public class GlobalExceptionHandler {
                 "internal_server_error",
                 "Hệ thống gặp lỗi, vui lòng thử lại sau.",
                 request.getRequestURI());
+    }
+
+    private boolean isClientAbort(Throwable throwable) {
+        Throwable current = throwable;
+        while (current != null) {
+            String className = current.getClass().getName();
+            String message = current.getMessage();
+            if (className.contains("ClientAbortException")
+                    || (message != null && (message.contains("Broken pipe") || message.contains("Connection reset by peer")))) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
     }
 
     private ResponseEntity<ApiErrorResponse> response(

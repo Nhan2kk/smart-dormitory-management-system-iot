@@ -82,11 +82,7 @@ public class TelemetryController {
 
     @PostMapping("/rooms/monthly-usage")
     public ResponseEntity<Map<String, Object>> getMonthlyRoomUsage(
-            @org.springframework.web.bind.annotation.RequestHeader(value = "X-Device-Key", required = false) String deviceKey,
             @RequestBody fit.se.smartdormitorymanagementsystemiot.dto.UtilityFilterRequest filter) {
-        if (deviceKey == null || !deviceKey.equals(expectedDeviceKey)) {
-            return ResponseEntity.status(org.springframework.http.HttpStatus.UNAUTHORIZED).build();
-        }
         if (filter == null || filter.getRoomCode() == null || filter.getRoomCode().isBlank()
                 || filter.getMonth() == null || filter.getYear() == null
                 || filter.getMonth() < 1 || filter.getMonth() > 12
