@@ -98,8 +98,8 @@ public class TelemetryController {
                 "roomCode", roomCode,
                 "electricityUnitPrice", TelemetryService.ELECTRICITY_UNIT_PRICE,
                 "waterUnitPrice", TelemetryService.WATER_UNIT_PRICE,
-                "electricity", electricityRepository.findByRoom_RoomCodeAndRecordedAtGreaterThanEqualAndRecordedAtLessThanOrderByRecordedAtAsc(roomCode, from, to),
-                "water", waterRepository.findByRoom_RoomCodeAndRecordedAtGreaterThanEqualAndRecordedAtLessThanOrderByRecordedAtAsc(roomCode, from, to)
+                "electricity", electricityRepository.findMonthlyReadings(roomCode, from, to),
+                "water", waterRepository.findMonthlyReadings(roomCode, from, to)
         ));
     }
 

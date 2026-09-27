@@ -5,13 +5,16 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import org.springframework.data.mongodb.repository.MongoRepository;
+import org.springframework.data.mongodb.repository.Query;
 import org.springframework.stereotype.Repository;
 
 @Repository
 public interface WaterHourlyReadingRepository extends MongoRepository<WaterHourlyReading, String> {
     List<WaterHourlyReading> findByRoom_RoomIdOrderByRecordedAtDesc(String roomId);
     List<WaterHourlyReading> findByRoom_RoomCodeOrderByRecordedAtDesc(String roomCode);
-    List<WaterHourlyReading> findByRoom_RoomCodeAndRecordedAtGreaterThanEqualAndRecordedAtLessThanOrderByRecordedAtAsc(
+    @Query(value = "{ 'room.roomCode': ?0, 'recordedAt': { '$gte': ?1, '$lt': ?2 } }",
+            sort = "{ 'recordedAt': 1 }")
+    List<WaterHourlyReading> findMonthlyReadings(
             String roomCode, Instant from, Instant to);
     Optional<WaterHourlyReading> findFirstByRoom_RoomIdOrderByRecordedAtDesc(String roomId);
     Optional<WaterHourlyReading> findFirstByRoom_RoomCodeOrderByRecordedAtDesc(String roomCode);
