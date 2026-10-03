@@ -62,8 +62,6 @@ public class TelemetryRiskEvaluator {
                     ? telemetry.getOccupantsCount()
                     : 4;
             boolean mlApplicable = "REAL".equalsIgnoreCase(telemetry.getDataSource())
-                    && "A101".equalsIgnoreCase(telemetry.getRoomCode())
-                    && "ESP32_IOT_01".equalsIgnoreCase(telemetry.getDeviceId())
                     && (telemetry.getQualityFlags() == null
                             || (!telemetry.getQualityFlags().contains("PARTIAL_INTERVAL")
                                     && !telemetry.getQualityFlags().contains("LONG_INTERVAL")));
@@ -71,7 +69,7 @@ public class TelemetryRiskEvaluator {
                     ? aiServiceClient.predictAnomaly(telemetry, pastHistory, occupants)
                     : AiServiceClient.AiPredictionResult.builder()
                             .mlElectricRisk(0.0).mlWaterRisk(0.0)
-                            .modelVersion("rules_only_non_a101").isFallback(true).build();
+                            .modelVersion("rules_only_simulated_or_low_quality").isFallback(true).build();
 
             // 4. Device health risk
             double deviceHealthRisk = 0.0;

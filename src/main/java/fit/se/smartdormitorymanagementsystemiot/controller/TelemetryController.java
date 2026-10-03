@@ -155,7 +155,7 @@ public class TelemetryController {
                 "status", "SUCCESS",
                 "message", "Đã nạp thành công " + count + " bản ghi dữ liệu mô phỏng cho các phòng KTX.",
                 "hours", hours,
-                "roomsCount", fit.se.smartdormitorymanagementsystemiot.service.RoomTelemetrySimulationService.SIMULATED_ROOMS.size()
+                "roomsCount", simulationService.activeSimulationRoomCount()
         ));
     }
 

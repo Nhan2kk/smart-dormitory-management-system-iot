@@ -39,6 +39,8 @@ public class HourlyTelemetryDocument {
     private Integer floor;
 
     private Integer occupantsCount;
+    private Instant occupancyAsOf;
+    private String simulationScenarioId;
 
     @Builder.Default
     private String dataSource = "REAL"; // REAL or SIMULATED
