@@ -41,6 +41,10 @@ public class TelemetryRiskEvaluator {
     @Value("${app.iot.risk.ml-alerts-enabled:false}")
     private boolean mlAlertsEnabled;
 
+    /** Chấm ML shadow cho dữ liệu SIMULATED để so sánh với luật; cảnh báo chỉ-ML vẫn chỉ dành cho REAL. */
+    @Value("${app.iot.risk.ml-on-simulated:true}")
+    private boolean mlOnSimulated;
+
     public void evaluateTelemetryRisk(HourlyTelemetryDocument telemetry) {
         telemetry = claimForProcessing(telemetry.getId());
         if (telemetry == null) {
@@ -57,11 +61,12 @@ public class TelemetryRiskEvaluator {
             // 2. Rule-based evaluation
             IotRiskRuleEngineService.RuleEvaluationResult ruleResult = ruleEngineService.evaluate(telemetry);
 
-            // 3. AI ML-based evaluation (using actual occupantsCount if available)
-            int occupants = (telemetry.getOccupantsCount() != null && telemetry.getOccupantsCount() >= 0)
-                    ? telemetry.getOccupantsCount()
-                    : 4;
-            boolean mlApplicable = "REAL".equalsIgnoreCase(telemetry.getDataSource())
+            // 3. AI ML-based evaluation; số cư trú không rõ thì không chấm ML thay vì đoán 4 người.
+            boolean occupancyKnown = telemetry.getOccupantsCount() != null && telemetry.getOccupantsCount() >= 0;
+            int occupants = occupancyKnown ? telemetry.getOccupantsCount() : 0;
+            boolean isReal = "REAL".equalsIgnoreCase(telemetry.getDataSource());
+            boolean mlApplicable = occupancyKnown
+                    && (isReal || mlOnSimulated)
                     && (telemetry.getQualityFlags() == null
                             || (!telemetry.getQualityFlags().contains("PARTIAL_INTERVAL")
                                     && !telemetry.getQualityFlags().contains("LONG_INTERVAL")));
@@ -69,7 +74,7 @@ public class TelemetryRiskEvaluator {
                     ? aiServiceClient.predictAnomaly(telemetry, pastHistory, occupants)
                     : AiServiceClient.AiPredictionResult.builder()
                             .mlElectricRisk(0.0).mlWaterRisk(0.0)
-                            .modelVersion("rules_only_simulated_or_low_quality").isFallback(true).build();
+                            .modelVersion("rules_only_unknown_occupancy_or_low_quality").isFallback(true).build();
 
             // 4. Device health risk
             double deviceHealthRisk = 0.0;
@@ -127,7 +132,8 @@ public class TelemetryRiskEvaluator {
             }
             boolean mlOnlyDetection = ruleRisk < 0.70 && deviceHealthRisk < 0.70
                     && Math.max(mlElecRisk, mlWaterRisk) >= 0.70;
-            if (mlOnlyDetection && !mlAlertsEnabled) {
+            boolean mlAlertsAllowed = mlAlertsEnabled && isReal;
+            if (mlOnlyDetection && !mlAlertsAllowed) {
                 combinedReasons.add("ML đang ở shadow mode; chưa phát cảnh báo chỉ dựa trên mô hình");
             }
 
@@ -148,7 +154,7 @@ public class TelemetryRiskEvaluator {
 
             // 6. If risk >= 0.70, generate or update incident alert delivery document with deterministic eventId
             if (finalScore >= 0.70 && incidentType != null
-                    && (!mlOnlyDetection || mlAlertsEnabled)) {
+                    && (!mlOnlyDetection || mlAlertsAllowed)) {
                 ZonedDateTime zdt = telemetry.getTimestamp() != null
                         ? telemetry.getTimestamp().atZone(VN_ZONE)
                         : ZonedDateTime.now(VN_ZONE);

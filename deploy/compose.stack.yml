@@ -46,6 +46,11 @@ services:
     image: sdms-ai:latest
     env_file:
       - ${AI_ENV_FILE:-../../smart-dormitory-management-system-ai/.env}
+    environment:
+      # Kho model train lại từ giao diện; container read-only nên phải ghi vào volume riêng.
+      ANOMALY_MODEL_STORE_DIR: /service/model-store
+    volumes:
+      - ai-model-store:/service/model-store
     ports:
       - "127.0.0.1:8000:8000"
     restart: unless-stopped
@@ -92,3 +97,6 @@ services:
 networks:
   sdms-internal:
     driver: bridge
+
+volumes:
+  ai-model-store:

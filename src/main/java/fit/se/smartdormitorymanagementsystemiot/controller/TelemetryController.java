@@ -27,7 +27,6 @@ public class TelemetryController {
     private final TelemetryService telemetryService;
     private final ElectricityHourlyReadingRepository electricityRepository;
     private final WaterHourlyReadingRepository waterRepository;
-    private final fit.se.smartdormitorymanagementsystemiot.service.RoomTelemetrySimulationService simulationService;
     private final fit.se.smartdormitorymanagementsystemiot.repository.AlertDeliveryRepository alertDeliveryRepository;
     private final String expectedDeviceKey;
 
@@ -35,13 +34,11 @@ public class TelemetryController {
             TelemetryService telemetryService,
             ElectricityHourlyReadingRepository electricityRepository,
             WaterHourlyReadingRepository waterRepository,
-            fit.se.smartdormitorymanagementsystemiot.service.RoomTelemetrySimulationService simulationService,
             fit.se.smartdormitorymanagementsystemiot.repository.AlertDeliveryRepository alertDeliveryRepository,
             @org.springframework.beans.factory.annotation.Value("${app.iot.device-key}") String expectedDeviceKey) {
         this.telemetryService = telemetryService;
         this.electricityRepository = electricityRepository;
         this.waterRepository = waterRepository;
-        this.simulationService = simulationService;
         this.alertDeliveryRepository = alertDeliveryRepository;
         this.expectedDeviceKey = expectedDeviceKey;
     }
@@ -138,25 +135,6 @@ public class TelemetryController {
         if (code == null || code.isBlank()) return ResponseEntity.badRequest().build();
         var detail = telemetryService.getRoomDetail(code);
         return detail != null ? ResponseEntity.ok(detail) : ResponseEntity.notFound().build();
-    }
-
-    @PostMapping("/simulate/seed")
-    public ResponseEntity<Map<String, Object>> seedSimulatedData(
-            @RequestBody(required = false) Map<String, Object> body) {
-        int hours = 48;
-        if (body != null && body.containsKey("hours")) {
-            try {
-                hours = Integer.parseInt(String.valueOf(body.get("hours")));
-            } catch (Exception ignored) {
-            }
-        }
-        int count = simulationService.seedPastHoursData(hours);
-        return ResponseEntity.ok(Map.of(
-                "status", "SUCCESS",
-                "message", "Đã nạp thành công " + count + " bản ghi dữ liệu mô phỏng cho các phòng KTX.",
-                "hours", hours,
-                "roomsCount", simulationService.activeSimulationRoomCount()
-        ));
     }
 
     @PostMapping("/emergency")
