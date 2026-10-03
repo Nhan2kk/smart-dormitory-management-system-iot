@@ -21,7 +21,6 @@ import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.core.query.Update;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 @Slf4j
@@ -37,13 +36,6 @@ public class TelemetryRiskEvaluator {
     private final IotRiskRuleEngineService ruleEngineService;
     private final AiServiceClient aiServiceClient;
     private final MongoTemplate mongoTemplate;
-
-    @Value("${app.iot.risk.ml-alerts-enabled:false}")
-    private boolean mlAlertsEnabled;
-
-    /** Chấm ML shadow cho dữ liệu SIMULATED để so sánh với luật; cảnh báo chỉ-ML vẫn chỉ dành cho REAL. */
-    @Value("${app.iot.risk.ml-on-simulated:true}")
-    private boolean mlOnSimulated;
 
     public void evaluateTelemetryRisk(HourlyTelemetryDocument telemetry) {
         telemetry = claimForProcessing(telemetry.getId());
@@ -64,9 +56,8 @@ public class TelemetryRiskEvaluator {
             // 3. AI ML-based evaluation; số cư trú không rõ thì không chấm ML thay vì đoán 4 người.
             boolean occupancyKnown = telemetry.getOccupantsCount() != null && telemetry.getOccupantsCount() >= 0;
             int occupants = occupancyKnown ? telemetry.getOccupantsCount() : 0;
-            boolean isReal = "REAL".equalsIgnoreCase(telemetry.getDataSource());
+            // Mọi phòng (có thiết bị hay mô phỏng) được chấm như nhau: một nguồn dữ liệu chung.
             boolean mlApplicable = occupancyKnown
-                    && (isReal || mlOnSimulated)
                     && (telemetry.getQualityFlags() == null
                             || (!telemetry.getQualityFlags().contains("PARTIAL_INTERVAL")
                                     && !telemetry.getQualityFlags().contains("LONG_INTERVAL")));
@@ -130,12 +121,6 @@ public class TelemetryRiskEvaluator {
             if (deviceHealthRisk > 0.5) {
                 combinedReasons.add("Lỗi phần cứng hoặc cảm biến không phản hồi");
             }
-            boolean mlOnlyDetection = ruleRisk < 0.70 && deviceHealthRisk < 0.70
-                    && Math.max(mlElecRisk, mlWaterRisk) >= 0.70;
-            boolean mlAlertsAllowed = mlAlertsEnabled && isReal;
-            if (mlOnlyDetection && !mlAlertsAllowed) {
-                combinedReasons.add("ML đang ở shadow mode; chưa phát cảnh báo chỉ dựa trên mô hình");
-            }
 
             // Update telemetry riskProcessing
             HourlyTelemetryDocument.RiskProcessingData riskData = HourlyTelemetryDocument.RiskProcessingData.builder()
@@ -153,8 +138,7 @@ public class TelemetryRiskEvaluator {
                     .build();
 
             // 6. If risk >= 0.70, generate or update incident alert delivery document with deterministic eventId
-            if (finalScore >= 0.70 && incidentType != null
-                    && (!mlOnlyDetection || mlAlertsAllowed)) {
+            if (finalScore >= 0.70 && incidentType != null) {
                 ZonedDateTime zdt = telemetry.getTimestamp() != null
                         ? telemetry.getTimestamp().atZone(VN_ZONE)
                         : ZonedDateTime.now(VN_ZONE);

@@ -32,5 +32,7 @@ public interface HourlyTelemetryRepository extends MongoRepository<HourlyTelemet
 
     Optional<HourlyTelemetryDocument> findFirstByRoomCodeOrderByTimestampDesc(String roomCode);
 
+    Optional<HourlyTelemetryDocument> findFirstByDeviceIdOrderByTimestampDesc(String deviceId);
+
     long countByRoomCode(String roomCode);
 }

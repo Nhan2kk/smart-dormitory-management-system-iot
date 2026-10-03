@@ -1,5 +1,7 @@
 package fit.se.smartdormitorymanagementsystemiot.service;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.net.URI;
@@ -8,6 +10,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.util.List;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -32,6 +35,21 @@ public class RoomOccupancyClient {
         this.serviceToken = serviceToken;
     }
 
+    /**
+     * Đọc snapshot từ server. {@code asOf} được tự parse vì ObjectMapper Jackson 2 của service không có
+     * module java.time (Spring Boot 4 dùng Jackson 3), để Jackson tự đổi sang {@link Instant} sẽ lỗi.
+     */
+    static Snapshot parse(ObjectMapper objectMapper, String body) throws IOException {
+        JsonNode root = objectMapper.readTree(body);
+        JsonNode asOf = root.path("asOf");
+        JsonNode rooms = root.path("rooms");
+        if (!asOf.isTextual() || !rooms.isArray()) {
+            throw new IllegalStateException("Room occupancy snapshot is missing asOf or rooms");
+        }
+        List<RoomEntry> entries = objectMapper.convertValue(rooms, new TypeReference<List<RoomEntry>>() {});
+        return new Snapshot(OffsetDateTime.parse(asOf.asText()).toInstant(), entries);
+    }
+
     public Snapshot fetch() {
         if (serviceToken == null || serviceToken.isBlank()) {
             throw new IllegalStateException("SERVER_SERVICE_TOKEN is required for room occupancy snapshot");
@@ -47,9 +65,8 @@ public class RoomOccupancyClient {
             if (response.statusCode() != 200) {
                 throw new IllegalStateException("Room occupancy snapshot returned HTTP " + response.statusCode());
             }
-            Snapshot snapshot = objectMapper.readValue(response.body(), Snapshot.class);
-            if (snapshot.asOf() == null || snapshot.rooms() == null
-                    || snapshot.asOf().isBefore(Instant.now().minus(Duration.ofMinutes(10)))) {
+            Snapshot snapshot = parse(objectMapper, response.body());
+            if (snapshot.asOf().isBefore(Instant.now().minus(Duration.ofMinutes(10)))) {
                 throw new IllegalStateException("Room occupancy snapshot is missing or stale");
             }
             return snapshot;

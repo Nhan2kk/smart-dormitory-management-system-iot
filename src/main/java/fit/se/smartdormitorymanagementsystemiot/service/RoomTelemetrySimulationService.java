@@ -19,6 +19,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -26,6 +28,8 @@ import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
@@ -46,6 +50,10 @@ public class RoomTelemetrySimulationService {
     /** Phòng chạy kịch bản rò rỉ nước ban đêm để demo; để trống là tắt. */
     @Value("${app.iot.simulation.demo-leak-room:}")
     private String demoLeakRoom;
+
+    /** Số giờ tối đa được bù khi mô phỏng bị gián đoạn (service dừng, server lỗi...). */
+    @Value("${app.iot.simulation.max-catch-up-hours:48}")
+    private int maxCatchUpHours;
 
     /** Các ngày (yyyy-MM-dd, giờ VN) chạy kịch bản rò rỉ; để trống thì chạy mọi đêm khi đã cấu hình phòng. */
     @Value("${app.iot.simulation.demo-leak-dates:}")
@@ -103,7 +111,17 @@ public class RoomTelemetrySimulationService {
         return rooms;
     }
 
-    /** Tạo dữ liệu cho giờ vừa hoàn tất tại mốc đầu giờ thực. */
+    /** Sau khi khởi động (deploy), bù ngay các giờ bị thiếu thay vì chờ tới đầu giờ kế tiếp. */
+    @EventListener(ApplicationReadyEvent.class)
+    public void catchUpAfterStartup() {
+        // Chạy nền để service vượt qua health check ngay, không chờ mô phỏng xong.
+        CompletableFuture.runAsync(this::generateScheduledHourlyTelemetry);
+    }
+
+    /**
+     * Tạo dữ liệu cho giờ vừa hoàn tất tại mốc đầu giờ thực, đồng thời bù các giờ còn thiếu của từng
+     * phòng kể từ bản ghi mô phỏng cuối cùng (tối đa {@code max-catch-up-hours}).
+     */
     @Scheduled(cron = "0 0 * * * *", zone = "Asia/Ho_Chi_Minh")
     public synchronized void generateScheduledHourlyTelemetry() {
         Instant currentHour = Instant.now().truncatedTo(ChronoUnit.HOURS);
@@ -111,14 +129,14 @@ public class RoomTelemetrySimulationService {
         try {
             rooms = currentRooms();
         } catch (RuntimeException exception) {
-            LOGGER.error("Bỏ qua lượt mô phỏng {}: không lấy được số cư trú từ server ({})",
-                    currentHour, exception.getMessage());
+            LOGGER.error("Bỏ qua lượt mô phỏng {}: không lấy được số cư trú từ server",
+                    currentHour, exception);
             return;
         }
         LOGGER.info("Mô phỏng điện nước giờ {} cho {} phòng", currentHour, rooms.size());
         for (RoomSimDefinition roomDef : rooms) {
             try {
-                generateRoomHourTelemetry(roomDef, currentHour);
+                generateRoomUpTo(roomDef, currentHour);
             } catch (RuntimeException exception) {
                 LOGGER.error("Mô phỏng phòng {} lỗi: {}", roomDef.roomCode(), exception.getMessage(), exception);
             }
@@ -140,20 +158,50 @@ public class RoomTelemetrySimulationService {
         return dates.contains(intervalEnd.minusSeconds(3600).atZone(VN_ZONE).toLocalDate());
     }
 
-    private void generateRoomHourTelemetry(RoomSimDefinition roomDef, Instant targetTime) {
-        String hourKey = targetTime.atZone(VN_ZONE).format(HOUR_FORMATTER);
-        if (hourlyTelemetryRepository.existsById("SIM_" + roomDef.roomCode + "_" + hourKey)) {
-            return;
+    /**
+     * Sinh các giờ còn thiếu của một phòng, từ sau bản ghi mô phỏng cuối tới {@code currentHour}.
+     * Chỉ số công tơ nối tiếp từ bản ghi cuối của chính thiết bị mô phỏng này. Phòng chưa có dữ liệu
+     * chỉ sinh giờ hiện tại (không seed lịch sử).
+     */
+    private void generateRoomUpTo(RoomSimDefinition roomDef, Instant currentHour) {
+        Optional<HourlyTelemetryDocument> last =
+                hourlyTelemetryRepository.findFirstByDeviceIdOrderByTimestampDesc("SIM_" + roomDef.roomCode);
+        Instant start = currentHour;
+        double elecMeter = roomDef.initialElecKwh;
+        double waterMeter = roomDef.initialWaterM3;
+        if (last.isPresent() && last.get().getTimestamp() != null) {
+            if (!last.get().getTimestamp().isBefore(currentHour)) {
+                return;
+            }
+            Instant earliest = currentHour.minus(Math.max(1, maxCatchUpHours) - 1L, ChronoUnit.HOURS);
+            Instant next = last.get().getTimestamp().plus(1, ChronoUnit.HOURS);
+            start = next.isAfter(earliest) ? next : earliest;
+            if (last.get().getElectricity() != null && last.get().getElectricity().getEndKwh() != null) {
+                elecMeter = last.get().getElectricity().getEndKwh();
+            }
+            if (last.get().getWater() != null && last.get().getWater().getEndM3() != null) {
+                waterMeter = last.get().getWater().getEndM3();
+            }
         }
+        int backfilled = 0;
+        for (Instant hour = start; !hour.isAfter(currentHour); hour = hour.plus(1, ChronoUnit.HOURS)) {
+            boolean backfill = hour.isBefore(currentHour);
+            double[] meters = generateRoomHourTelemetry(roomDef, hour, elecMeter, waterMeter, backfill);
+            elecMeter = meters[0];
+            waterMeter = meters[1];
+            if (backfill) {
+                backfilled++;
+            }
+        }
+        if (backfilled > 0) {
+            LOGGER.info("Đã bù {} giờ thiếu cho phòng {}", backfilled, roomDef.roomCode);
+        }
+    }
+
+    /** Sinh một giờ và trả về chỉ số công tơ sau giờ đó {điện kWh, nước m3}. */
+    private double[] generateRoomHourTelemetry(RoomSimDefinition roomDef, Instant targetTime,
+            double prevElec, double prevWater, boolean backfill) {
         ZonedDateTime zdt = targetTime.atZone(VN_ZONE);
-
-        double prevElec = electricityRepository.findFirstByRoom_RoomCodeOrderByRecordedAtDesc(roomDef.roomCode)
-                .map(r -> r.getMetrics().getEndKwh())
-                .orElse(roomDef.initialElecKwh);
-
-        double prevWater = waterRepository.findFirstByRoom_RoomCodeOrderByRecordedAtDesc(roomDef.roomCode)
-                .map(r -> r.getMetrics().getEndM3())
-                .orElse(roomDef.initialWaterM3);
 
         RoomConsumptionProfile.HourUsage usage = RoomConsumptionProfile.forHour(
                 roomDef.roomCode, roomDef.buildingCode, roomDef.occupantsCount, targetTime,
@@ -167,11 +215,15 @@ public class RoomTelemetrySimulationService {
         electricityRepository.save(elec);
         waterRepository.save(water);
 
-        HourlyTelemetryDocument unified = buildUnifiedDocument(roomDef, targetTime, elec, water, usage);
+        HourlyTelemetryDocument unified = buildUnifiedDocument(roomDef, targetTime, elec, water, usage, backfill);
         if (!hourlyTelemetryRepository.existsById(unified.getId())) {
             hourlyTelemetryRepository.save(unified);
-            telemetryRiskEvaluator.evaluateTelemetryRisk(unified);
+            if (!backfill) {
+                // Giờ bù là quá khứ: không phát cảnh báo hồi tố cho BQL.
+                telemetryRiskEvaluator.evaluateTelemetryRisk(unified);
+            }
         }
+        return new double[] {endElec, endWater};
     }
 
     private HourlyTelemetryDocument buildUnifiedDocument(
@@ -179,7 +231,8 @@ public class RoomTelemetrySimulationService {
             Instant targetTime,
             ElectricityHourlyReading elec,
             WaterHourlyReading water,
-            RoomConsumptionProfile.HourUsage usage) {
+            RoomConsumptionProfile.HourUsage usage,
+            boolean backfill) {
         String hourKey = targetTime.atZone(VN_ZONE).format(HOUR_FORMATTER);
         var em = elec.getMetrics();
         var wm = water.getMetrics();
@@ -203,7 +256,7 @@ public class RoomTelemetrySimulationService {
                 .activeSeconds((long) usage.waterActiveSeconds())
                 .sampleCount(60)
                 .sensorReadOk(true)
-                .isBackfill(false)
+                .isBackfill(backfill)
                 .electricity(HourlyTelemetryDocument.ElectricityReadingData.builder()
                         .startKwh(em.getStartKwh())
                         .endKwh(em.getEndKwh())
@@ -225,11 +278,14 @@ public class RoomTelemetrySimulationService {
                         .peakFlowRateLpm(wm.getPeakFlowRateLpm())
                         .build())
                 .riskProcessing(HourlyTelemetryDocument.RiskProcessingData.builder()
-                        .status("PENDING")
+                        .status(backfill ? "PROCESSED" : "PENDING")
                         .attemptCount(0)
-                        .nextAttemptAt(Instant.now())
+                        .nextAttemptAt(backfill ? null : Instant.now())
+                        .processedAt(backfill ? Instant.now() : null)
                         .incidentCreated(false)
-                        .reasons(List.of())
+                        .reasons(backfill
+                                ? List.of("Bù giờ mô phỏng bị thiếu; không phát cảnh báo hồi tố")
+                                : List.of())
                         .build())
                 .createdAt(Instant.now())
                 .updatedAt(Instant.now())
