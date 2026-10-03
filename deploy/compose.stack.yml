@@ -76,6 +76,11 @@ services:
     image: sdms-iot:latest
     env_file:
       - ${IOT_ENV_FILE:-../.env}
+    environment:
+      # Gọi các service khác qua tên service trong mạng sdms-internal. Bên trong container,
+      # "localhost" là chính IoT nên không dùng được; giá trị ở đây ưu tiên hơn file .env.
+      SERVER_BASE_URL: http://backend:8080/api/sdms/v1
+      AI_SERVICE_URL: http://ai-service:8000/api/sdms/v1
     ports:
       - "127.0.0.1:8081:8081"
     restart: unless-stopped
