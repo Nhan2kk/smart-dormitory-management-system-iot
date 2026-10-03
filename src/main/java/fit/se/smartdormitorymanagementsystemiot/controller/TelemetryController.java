@@ -96,8 +96,6 @@ public class TelemetryController {
         String roomCode = filter.getRoomCode().trim().toUpperCase(java.util.Locale.ROOT);
         return ResponseEntity.ok(Map.of(
                 "roomCode", roomCode,
-                "electricityUnitPrice", TelemetryService.ELECTRICITY_UNIT_PRICE,
-                "waterUnitPrice", TelemetryService.WATER_UNIT_PRICE,
                 "electricity", electricityRepository.findMonthlyReadings(roomCode, from, to),
                 "water", waterRepository.findMonthlyReadings(roomCode, from, to)
         ));

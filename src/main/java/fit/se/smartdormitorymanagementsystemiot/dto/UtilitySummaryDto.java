@@ -12,7 +12,7 @@ import lombok.NoArgsConstructor;
 public class UtilitySummaryDto {
     private double totalElectricityKwh;
     private double totalWaterM3;
-    private double totalCost;
+    private Double totalCost;
     private int occupiedRooms;
     private int totalRooms;
     private int anomalyRoomsCount;

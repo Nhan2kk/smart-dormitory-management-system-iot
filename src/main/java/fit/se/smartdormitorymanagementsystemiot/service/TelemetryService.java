@@ -33,8 +33,6 @@ public class TelemetryService {
     private static final ZoneId VN_ZONE = ZoneId.of("Asia/Ho_Chi_Minh");
     private static final DateTimeFormatter HOUR_FORMATTER = DateTimeFormatter.ofPattern("yyyyMMddHH");
 
-    public static final double ELECTRICITY_UNIT_PRICE = 3000.0; // VND / kWh
-    public static final double WATER_UNIT_PRICE = 15000.0;       // VND / m3
 
     private final ElectricityHourlyReadingRepository electricityRepository;
     private final WaterHourlyReadingRepository waterRepository;
@@ -463,12 +461,11 @@ public class TelemetryService {
         long totalRooms = roomCodes.size();
         long occupiedRooms = occupiedRoomCodes.size();
 
-        double totalCost = Math.round(totalElec * ELECTRICITY_UNIT_PRICE + totalWater * WATER_UNIT_PRICE);
 
         return UtilitySummaryDto.builder()
                 .totalElectricityKwh(Math.round(totalElec * 10.0) / 10.0)
                 .totalWaterM3(Math.round(totalWater * 100.0) / 100.0)
-                .totalCost(totalCost)
+                .totalCost(null)
                 .occupiedRooms((int) occupiedRooms)
                 .totalRooms((int) totalRooms)
                 .anomalyRoomsCount((int) anomalyCount)
@@ -561,6 +558,7 @@ public class TelemetryService {
                     .build());
 
             if (e.getMetrics() != null) {
+                item.setHasElectricityData(true);
                 item.setElectricityKwh(item.getElectricityKwh() + e.getMetrics().getConsumptionKwh());
                 item.setEndElectricityKwh(Math.max(item.getEndElectricityKwh(), e.getMetrics().getEndKwh()));
                 if (item.getStartElectricityKwh() == 0.0) {
@@ -590,6 +588,7 @@ public class TelemetryService {
                     .build());
 
             if (w.getMetrics() != null) {
+                item.setHasWaterData(true);
                 item.setWaterM3(item.getWaterM3() + w.getMetrics().getConsumptionM3());
                 item.setEndWaterM3(Math.max(item.getEndWaterM3(), w.getMetrics().getEndM3()));
                 if (item.getStartWaterM3() == 0.0) {
@@ -608,9 +607,10 @@ public class TelemetryService {
         for (UtilityRoomItemDto item : map.values()) {
             item.setElectricityKwh(Math.round(item.getElectricityKwh() * 1000.0) / 1000.0);
             item.setWaterM3(Math.round(item.getWaterM3() * 10000.0) / 10000.0);
-            item.setElectricityCost(Math.round(item.getElectricityKwh() * ELECTRICITY_UNIT_PRICE));
-            item.setWaterCost(Math.round(item.getWaterM3() * WATER_UNIT_PRICE));
-            item.setTotalCost(item.getElectricityCost() + item.getWaterCost());
+            // Pricing belongs to the main server's versioned dormitory-wide tariff.
+            item.setElectricityCost(null);
+            item.setWaterCost(null);
+            item.setTotalCost(null);
         }
 
         List<UtilityRoomItemDto> result = new ArrayList<>(map.values());

@@ -19,12 +19,14 @@ public class UtilityRoomItemDto {
     private double startElectricityKwh;
     private double endElectricityKwh;
     private double electricityKwh;
+    private boolean hasElectricityData;
     private double startWaterM3;
     private double endWaterM3;
     private double waterM3;
-    private double electricityCost;
-    private double waterCost;
-    private double totalCost;
+    private boolean hasWaterData;
+    private Double electricityCost;
+    private Double waterCost;
+    private Double totalCost;
     private String status; // "normal", "high", "anomaly"
     private boolean hasAnomaly;
     private String anomalyDescription;
