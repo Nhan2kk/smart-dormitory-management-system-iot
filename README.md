@@ -1,5 +1,8 @@
 # Smart Dormitory IoT Service
 
+Swagger local: `http://localhost:8081/api/sdms/v1/swagger-ui/index.html`.
+Xem [hướng dẫn Swagger AI/IoT qua domain deploy](docs/SWAGGER_DEPLOY.md).
+
 IoT microservice sử dụng Spring Boot 4.1 và Java 21. Phiên bản đầu cung cấp controller
 kiểm tra để xác minh build, container và kết nối nội bộ trước khi tích hợp MQTT/ESP32.
 

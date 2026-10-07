@@ -7,6 +7,7 @@ import fit.se.smartdormitorymanagementsystemiot.models.WaterHourlyReading;
 import fit.se.smartdormitorymanagementsystemiot.repository.ElectricityHourlyReadingRepository;
 import fit.se.smartdormitorymanagementsystemiot.repository.WaterHourlyReadingRepository;
 import fit.se.smartdormitorymanagementsystemiot.service.TelemetryService;
+import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import jakarta.validation.Valid;
 import java.util.List;
 import java.util.Map;
@@ -44,6 +45,7 @@ public class TelemetryController {
     }
 
     @PostMapping("/hourly")
+    @SecurityRequirement(name = "deviceKey")
     public ResponseEntity<HourlyTelemetryResponse> receiveHourlyTelemetry(
             @org.springframework.web.bind.annotation.RequestHeader(value = "X-Device-Key", required = false) String deviceKey,
             @Valid @RequestBody HourlyTelemetryRequest request) {
@@ -138,6 +140,7 @@ public class TelemetryController {
     }
 
     @PostMapping("/emergency")
+    @SecurityRequirement(name = "deviceKey")
     public ResponseEntity<Map<String, Object>> receiveEmergencyAlert(
             @org.springframework.web.bind.annotation.RequestHeader(value = "X-Device-Key", required = false) String deviceKey,
             @RequestBody Map<String, Object> payload) {

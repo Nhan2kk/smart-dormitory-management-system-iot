@@ -11,6 +11,8 @@ services:
     environment:
       SPRING_PROFILES_ACTIVE: prod
       AI_SERVICE_URL: http://ai-service:8000/api/sdms/v1
+      # Swagger công khai qua Nginx ở /iot, chỉ để xem (ẩn "Try it out").
+      SWAGGER_TRY_IT_OUT_METHODS: none
       IOT_SERVICE_BASE_URL: http://iot-service:8081
     ports:
       - "127.0.0.1:8080:8080"
@@ -49,6 +51,10 @@ services:
     environment:
       # Kho model train lại từ giao diện; container read-only nên phải ghi vào volume riêng.
       ANOMALY_MODEL_STORE_DIR: /service/model-store
+      # Swagger công khai qua Nginx ở /ai, chỉ để xem (ẩn "Try it out").
+      DOCS_ENABLED: "true"
+      ROOT_PATH: /ai
+      DOCS_TRY_IT_OUT: "false"
     volumes:
       - ai-model-store:/service/model-store
     ports:
