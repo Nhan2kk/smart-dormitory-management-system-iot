@@ -38,7 +38,8 @@ class RoomTelemetrySimulationServiceTest {
                 mock(WaterHourlyReadingRepository.class),
                 hourlyRepository,
                 riskEvaluator,
-                occupancyClient);
+                occupancyClient,
+                mock(TelemetryUpdateNotifier.class));
         ReflectionTestUtils.setField(service, "maxCatchUpHours", 48);
         ReflectionTestUtils.setField(service, "demoLeakRoom", "");
         ReflectionTestUtils.setField(service, "demoLeakDates", "");

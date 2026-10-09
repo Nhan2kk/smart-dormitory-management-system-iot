@@ -39,18 +39,21 @@ public class TelemetryService {
     private final MongoTemplate mongoTemplate;
     private final fit.se.smartdormitorymanagementsystemiot.repository.HourlyTelemetryRepository hourlyTelemetryRepository;
     private final TelemetryRiskEvaluator telemetryRiskEvaluator;
+    private final TelemetryUpdateNotifier telemetryUpdateNotifier;
 
     public TelemetryService(
             ElectricityHourlyReadingRepository electricityRepository,
             WaterHourlyReadingRepository waterRepository,
             MongoTemplate mongoTemplate,
             fit.se.smartdormitorymanagementsystemiot.repository.HourlyTelemetryRepository hourlyTelemetryRepository,
-            TelemetryRiskEvaluator telemetryRiskEvaluator) {
+            TelemetryRiskEvaluator telemetryRiskEvaluator,
+            TelemetryUpdateNotifier telemetryUpdateNotifier) {
         this.electricityRepository = electricityRepository;
         this.waterRepository = waterRepository;
         this.mongoTemplate = mongoTemplate;
         this.hourlyTelemetryRepository = hourlyTelemetryRepository;
         this.telemetryRiskEvaluator = telemetryRiskEvaluator;
+        this.telemetryUpdateNotifier = telemetryUpdateNotifier;
     }
 
     public HourlyTelemetryResponse processHourlyTelemetry(HourlyTelemetryRequest request) {
@@ -213,6 +216,11 @@ public class TelemetryService {
         } catch (Exception e) {
             LOGGER.error("Lỗi khi lưu HourlyTelemetryDocument và đánh giá rủi ro: {}", e.getMessage(), e);
             throw new IllegalStateException("Failed to persist unified hourly telemetry", e);
+        }
+
+        if (elecId != null || waterId != null) {
+            // Báo server để đẩy WebSocket "có số liệu giờ mới" cho web và mobile.
+            telemetryUpdateNotifier.record(roomSnapshot.getRoomCode(), recordedAt);
         }
 
         String status = anomalies.isEmpty() ? "SUCCESS" : "WARNING";

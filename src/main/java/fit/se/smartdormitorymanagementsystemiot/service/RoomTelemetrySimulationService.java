@@ -46,6 +46,7 @@ public class RoomTelemetrySimulationService {
     private final HourlyTelemetryRepository hourlyTelemetryRepository;
     private final TelemetryRiskEvaluator telemetryRiskEvaluator;
     private final RoomOccupancyClient roomOccupancyClient;
+    private final TelemetryUpdateNotifier telemetryUpdateNotifier;
 
     /** Phòng chạy kịch bản rò rỉ nước ban đêm để demo; để trống là tắt. */
     @Value("${app.iot.simulation.demo-leak-room:}")
@@ -64,12 +65,14 @@ public class RoomTelemetrySimulationService {
             WaterHourlyReadingRepository waterRepository,
             HourlyTelemetryRepository hourlyTelemetryRepository,
             TelemetryRiskEvaluator telemetryRiskEvaluator,
-            RoomOccupancyClient roomOccupancyClient) {
+            RoomOccupancyClient roomOccupancyClient,
+            TelemetryUpdateNotifier telemetryUpdateNotifier) {
         this.electricityRepository = electricityRepository;
         this.waterRepository = waterRepository;
         this.hourlyTelemetryRepository = hourlyTelemetryRepository;
         this.telemetryRiskEvaluator = telemetryRiskEvaluator;
         this.roomOccupancyClient = roomOccupancyClient;
+        this.telemetryUpdateNotifier = telemetryUpdateNotifier;
     }
 
     public record RoomSimDefinition(
@@ -214,6 +217,8 @@ public class RoomTelemetrySimulationService {
         WaterHourlyReading water = buildWaterDoc(roomDef, targetTime, zdt, prevWater, endWater, usage);
         electricityRepository.save(elec);
         waterRepository.save(water);
+        // Báo server để đẩy WebSocket "có số liệu giờ mới" (gom theo lô, giữ giờ mới nhất của phòng).
+        telemetryUpdateNotifier.record(roomDef.roomCode, targetTime);
 
         HourlyTelemetryDocument unified = buildUnifiedDocument(roomDef, targetTime, elec, water, usage, backfill);
         if (!hourlyTelemetryRepository.existsById(unified.getId())) {
