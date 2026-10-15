@@ -100,6 +100,43 @@ public class TelemetryController {
         ));
     }
 
+    @PostMapping("/rooms/interval-usage")
+    @SecurityRequirement(name = "deviceKey")
+    public ResponseEntity<?> getIntervalUsage(
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-Device-Key", required = false) String deviceKey,
+            @Valid @RequestBody fit.se.smartdormitorymanagementsystemiot.dto.UtilityIntervalRequest request) {
+        if (deviceKey == null || !deviceKey.equals(expectedDeviceKey)) {
+            return ResponseEntity.status(401).build();
+        }
+        if (!request.from().isBefore(request.to()) || request.to().isAfter(java.time.Instant.now())
+                || java.time.Duration.between(request.from(), request.to()).toDays() > 366
+                || request.from().getEpochSecond() % 3600 != 0 || request.from().getNano() != 0
+                || request.to().getEpochSecond() % 3600 != 0 || request.to().getNano() != 0) {
+            return ResponseEntity.badRequest().body(Map.of("message", "Khoảng chốt phải tròn giờ, không ở tương lai và tối đa 366 ngày"));
+        }
+        String code = request.roomCode().trim().toUpperCase(java.util.Locale.ROOT);
+        var electricity = electricityRepository.findMonthlyReadings(code, request.from().plusMillis(1), request.to().plusMillis(1));
+        var water = waterRepository.findMonthlyReadings(code, request.from().plusMillis(1), request.to().plusMillis(1));
+        long expected = java.time.Duration.between(request.from(), request.to()).toHours();
+        // Count distinct hours, reject gaps, duplicates, negative/reset meters and partial intervals.
+        boolean electricComplete = electricity.stream().allMatch(r -> r.getMetrics()!=null)
+                && fit.se.smartdormitorymanagementsystemiot.service.UtilityIntervalCoverage.complete(electricity,request.from(),request.to(),ElectricityHourlyReading::getRecordedAt,
+                    r->r.getMetrics().getStartKwh(),r->r.getMetrics().getEndKwh(),r->r.getMetrics().getConsumptionKwh());
+        boolean waterComplete = water.stream().allMatch(r -> r.getMetrics()!=null)
+                && fit.se.smartdormitorymanagementsystemiot.service.UtilityIntervalCoverage.complete(water,request.from(),request.to(),WaterHourlyReading::getRecordedAt,
+                    r->r.getMetrics().getStartM3(),r->r.getMetrics().getEndM3(),r->r.getMetrics().getConsumptionM3());
+        var result = new java.util.LinkedHashMap<String, Object>();
+        result.put("roomCode",code);result.put("from",request.from());result.put("to",request.to());
+        result.put("expectedHours",expected);result.put("electricityHours",electricity.size());result.put("waterHours",water.size());result.put("complete",electricComplete&&waterComplete);
+        result.put("electricityKwh",electricity.stream().filter(r->r.getMetrics()!=null).mapToDouble(r->r.getMetrics().getConsumptionKwh()).sum());
+        result.put("waterM3",water.stream().filter(r->r.getMetrics()!=null).mapToDouble(r->r.getMetrics().getConsumptionM3()).sum());
+        if(electricComplete){result.put("electricityStartKwh",electricity.getFirst().getMetrics().getStartKwh());result.put("electricityEndKwh",electricity.getLast().getMetrics().getEndKwh());}
+        if(waterComplete){result.put("waterStartM3",water.getFirst().getMetrics().getStartM3());result.put("waterEndM3",water.getLast().getMetrics().getEndM3());}
+        result.put("electricityReadingIds",electricity.stream().map(ElectricityHourlyReading::getId).toList());
+        result.put("waterReadingIds",water.stream().map(WaterHourlyReading::getId).toList());
+        return ResponseEntity.ok(result);
+    }
+
     @PostMapping("/summary")
     public ResponseEntity<fit.se.smartdormitorymanagementsystemiot.dto.UtilitySummaryDto> getSummary(
             @RequestBody(required = false) fit.se.smartdormitorymanagementsystemiot.dto.UtilityFilterRequest filter) {
