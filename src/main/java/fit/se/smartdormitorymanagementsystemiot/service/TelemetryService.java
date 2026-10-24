@@ -40,6 +40,7 @@ public class TelemetryService {
     private final fit.se.smartdormitorymanagementsystemiot.repository.HourlyTelemetryRepository hourlyTelemetryRepository;
     private final TelemetryRiskEvaluator telemetryRiskEvaluator;
     private final TelemetryUpdateNotifier telemetryUpdateNotifier;
+    private final UtilityUsageAggregator usage;
 
     public TelemetryService(
             ElectricityHourlyReadingRepository electricityRepository,
@@ -47,13 +48,15 @@ public class TelemetryService {
             MongoTemplate mongoTemplate,
             fit.se.smartdormitorymanagementsystemiot.repository.HourlyTelemetryRepository hourlyTelemetryRepository,
             TelemetryRiskEvaluator telemetryRiskEvaluator,
-            TelemetryUpdateNotifier telemetryUpdateNotifier) {
+            TelemetryUpdateNotifier telemetryUpdateNotifier,
+            UtilityUsageAggregator usage) {
         this.electricityRepository = electricityRepository;
         this.waterRepository = waterRepository;
         this.mongoTemplate = mongoTemplate;
         this.hourlyTelemetryRepository = hourlyTelemetryRepository;
         this.telemetryRiskEvaluator = telemetryRiskEvaluator;
         this.telemetryUpdateNotifier = telemetryUpdateNotifier;
+        this.usage = usage;
     }
 
     public HourlyTelemetryResponse processHourlyTelemetry(HourlyTelemetryRequest request) {
@@ -433,87 +436,49 @@ public class TelemetryService {
     }
 
     public UtilitySummaryDto getSummary(String buildingCode, Integer month, Integer year) {
-        Query query = new Query();
-        applyUtilityFilters(query, buildingCode, month, year);
+        org.bson.Document filter = utilityFilter(buildingCode, month, year);
+        UtilityUsageAggregator.Totals elec = usage.totals(UtilityUsageAggregator.Kind.ELECTRICITY, filter);
+        UtilityUsageAggregator.Totals water = usage.totals(UtilityUsageAggregator.Kind.WATER, filter);
 
-        List<ElectricityHourlyReading> elecReadings = mongoTemplate.find(query, ElectricityHourlyReading.class);
-        List<WaterHourlyReading> waterReadings = mongoTemplate.find(query, WaterHourlyReading.class);
-
-        double totalElec = elecReadings.stream()
-                .mapToDouble(r -> r.getMetrics() != null ? r.getMetrics().getConsumptionKwh() : 0.0)
-                .sum();
-        double totalWater = waterReadings.stream()
-                .mapToDouble(r -> r.getMetrics() != null ? r.getMetrics().getConsumptionM3() : 0.0)
-                .sum();
-
-        long anomalyCount = elecReadings.stream().filter(r -> r.getAiLabel() != null && !"NORMAL".equalsIgnoreCase(r.getAiLabel().getStatus())).count()
-                + waterReadings.stream().filter(r -> r.getAiLabel() != null && !"NORMAL".equalsIgnoreCase(r.getAiLabel().getStatus())).count();
-
-        java.util.Set<String> roomCodes = new java.util.HashSet<>();
-        java.util.Set<String> occupiedRoomCodes = new java.util.HashSet<>();
-        java.util.Set<String> deviceIds = new java.util.HashSet<>();
-        for (ElectricityHourlyReading reading : elecReadings) {
-            if (reading.getRoom() != null && reading.getRoom().getRoomCode() != null) {
-                roomCodes.add(reading.getRoom().getRoomCode());
-                if (reading.getRoom().getOccupantsCount() > 0) occupiedRoomCodes.add(reading.getRoom().getRoomCode());
-            }
-            if (reading.getDeviceId() != null) deviceIds.add(reading.getDeviceId());
-        }
-        for (WaterHourlyReading reading : waterReadings) {
-            if (reading.getRoom() != null && reading.getRoom().getRoomCode() != null) {
-                roomCodes.add(reading.getRoom().getRoomCode());
-                if (reading.getRoom().getOccupantsCount() > 0) occupiedRoomCodes.add(reading.getRoom().getRoomCode());
-            }
-            if (reading.getDeviceId() != null) deviceIds.add(reading.getDeviceId());
-        }
-        long totalRooms = roomCodes.size();
-        long occupiedRooms = occupiedRoomCodes.size();
-
+        java.util.Set<String> roomCodes = new java.util.HashSet<>(elec.rooms());
+        roomCodes.addAll(water.rooms());
+        java.util.Set<String> occupiedRoomCodes = new java.util.HashSet<>(elec.occupiedRooms());
+        occupiedRoomCodes.addAll(water.occupiedRooms());
+        java.util.Set<String> deviceIds = new java.util.HashSet<>(elec.devices());
+        deviceIds.addAll(water.devices());
 
         return UtilitySummaryDto.builder()
-                .totalElectricityKwh(Math.round(totalElec * 10.0) / 10.0)
-                .totalWaterM3(Math.round(totalWater * 100.0) / 100.0)
+                .totalElectricityKwh(Math.round(elec.consumption() * 10.0) / 10.0)
+                .totalWaterM3(Math.round(water.consumption() * 100.0) / 100.0)
                 .totalCost(null)
-                .occupiedRooms((int) occupiedRooms)
-                .totalRooms((int) totalRooms)
-                .anomalyRoomsCount((int) anomalyCount)
+                .occupiedRooms(occupiedRoomCodes.size())
+                .totalRooms(roomCodes.size())
+                .anomalyRoomsCount((int) (elec.anomalies() + water.anomalies()))
                 .activeDevicesCount(deviceIds.size())
                 .build();
+    }
+
+    /** Bộ lọc tòa nhà / tháng / năm dạng Document để dùng trong aggregation. */
+    private org.bson.Document utilityFilter(String buildingCode, Integer month, Integer year) {
+        Query query = new Query();
+        applyUtilityFilters(query, buildingCode, month, year);
+        return query.getQueryObject();
     }
 
     public UtilityAnalyticsDto getAnalytics(String buildingCode, Integer month, Integer year) {
         int targetYear = year != null ? year : ZonedDateTime.now(VN_ZONE).getYear();
         int targetMonth = month != null && month >= 1 && month <= 12 ? month : 12;
-        Query yearQuery = new Query();
-        applyUtilityFilters(yearQuery, buildingCode, null, targetYear);
-        List<ElectricityHourlyReading> electricity = mongoTemplate.find(yearQuery, ElectricityHourlyReading.class);
-        List<WaterHourlyReading> water = mongoTemplate.find(yearQuery, WaterHourlyReading.class);
-
-        double[] monthlyElectricity = new double[13];
-        double[] monthlyWater = new double[13];
-        int[] monthlyRecords = new int[13];
-        for (ElectricityHourlyReading reading : electricity) {
-            if (reading.getRecordedAt() == null || reading.getMetrics() == null) continue;
-            int index = reading.getRecordedAt().atZone(VN_ZONE).getMonthValue();
-            if (index <= targetMonth) {
-                monthlyElectricity[index] += reading.getMetrics().getConsumptionKwh();
-                monthlyRecords[index]++;
-            }
-        }
-        for (WaterHourlyReading reading : water) {
-            if (reading.getRecordedAt() == null || reading.getMetrics() == null) continue;
-            int index = reading.getRecordedAt().atZone(VN_ZONE).getMonthValue();
-            if (index <= targetMonth) {
-                monthlyWater[index] += reading.getMetrics().getConsumptionM3();
-                monthlyRecords[index]++;
-            }
-        }
+        // Cộng dồn theo tháng ngay trong MongoDB, không nạp số đo theo giờ của cả năm vào bộ nhớ.
+        org.bson.Document yearFilter = utilityFilter(buildingCode, null, targetYear);
+        java.util.Map<Integer, double[]> electricityByMonth = usage.byMonth(UtilityUsageAggregator.Kind.ELECTRICITY, yearFilter);
+        java.util.Map<Integer, double[]> waterByMonth = usage.byMonth(UtilityUsageAggregator.Kind.WATER, yearFilter);
         List<UtilityAnalyticsDto.MonthlyTrendPoint> trends = new ArrayList<>();
         for (int index = 1; index <= targetMonth; index++) {
-            if (monthlyRecords[index] == 0) continue;
+            double[] e = electricityByMonth.getOrDefault(index, new double[2]);
+            double[] w = waterByMonth.getOrDefault(index, new double[2]);
+            if (e[1] + w[1] == 0) continue;
             trends.add(new UtilityAnalyticsDto.MonthlyTrendPoint(
-                    index, Math.round(monthlyElectricity[index] * 1000.0) / 1000.0,
-                    Math.round(monthlyWater[index] * 10000.0) / 10000.0));
+                    index, Math.round(e[0] * 1000.0) / 1000.0, Math.round(w[0] * 10000.0) / 10000.0));
         }
 
         List<UtilityRoomItemDto> rooms = getRoomList(buildingCode, month, targetYear, null, null);
@@ -542,73 +507,24 @@ public class TelemetryService {
     }
 
     public List<UtilityRoomItemDto> getRoomList(String buildingCode, Integer month, Integer year, String status, String keyword) {
-        Query query = new Query();
-        applyUtilityFilters(query, buildingCode, month, year);
-        query.with(org.springframework.data.domain.Sort.by(org.springframework.data.domain.Sort.Direction.ASC, "recordedAt"));
+        org.bson.Document filter = utilityFilter(buildingCode, month, year);
+        java.util.Map<String, UtilityRoomItemDto> map = new java.util.TreeMap<>();
 
-        List<ElectricityHourlyReading> elecReadings = mongoTemplate.find(query, ElectricityHourlyReading.class);
-        List<WaterHourlyReading> waterReadings = mongoTemplate.find(query, WaterHourlyReading.class);
-
-        java.util.Map<String, UtilityRoomItemDto> map = new java.util.LinkedHashMap<>();
-
-        for (ElectricityHourlyReading e : elecReadings) {
-            if (e.getRoom() == null || e.getRoom().getRoomCode() == null) continue;
-            String code = e.getRoom().getRoomCode().toUpperCase();
-            UtilityRoomItemDto item = map.computeIfAbsent(code, k -> UtilityRoomItemDto.builder()
-                    .id("util-" + code)
-                    .roomCode(code)
-                    .buildingCode(e.getRoom().getBuildingCode() != null ? e.getRoom().getBuildingCode() : "A")
-                    .floor(e.getRoom().getFloor())
-                    .occupantsCount(e.getRoom().getOccupantsCount())
-                    .status("normal")
-                    .hasAnomaly(false)
-                    .lastReportedAt(e.getRecordedAt())
-                    .build());
-
-            if (e.getMetrics() != null) {
-                item.setHasElectricityData(true);
-                item.setElectricityKwh(item.getElectricityKwh() + e.getMetrics().getConsumptionKwh());
-                item.setEndElectricityKwh(Math.max(item.getEndElectricityKwh(), e.getMetrics().getEndKwh()));
-                if (item.getStartElectricityKwh() == 0.0) {
-                    item.setStartElectricityKwh(e.getMetrics().getStartKwh());
-                }
-            }
-
-            if (e.getAiLabel() != null && !"NORMAL".equalsIgnoreCase(e.getAiLabel().getStatus())) {
-                item.setHasAnomaly(true);
-                item.setStatus("anomaly");
-                item.setAnomalyDescription(e.getAiLabel().getNote());
-            }
+        for (UtilityUsageAggregator.RoomUsage e : usage.byRoom(UtilityUsageAggregator.Kind.ELECTRICITY, filter)) {
+            UtilityRoomItemDto item = map.computeIfAbsent(e.roomCode(), code -> newRoomItem(code, e));
+            item.setHasElectricityData(e.hasData());
+            item.setElectricityKwh(e.consumption());
+            item.setStartElectricityKwh(e.start());
+            item.setEndElectricityKwh(e.end());
+            mergeRoomUsage(item, e);
         }
-
-        for (WaterHourlyReading w : waterReadings) {
-            if (w.getRoom() == null || w.getRoom().getRoomCode() == null) continue;
-            String code = w.getRoom().getRoomCode().toUpperCase();
-            UtilityRoomItemDto item = map.computeIfAbsent(code, k -> UtilityRoomItemDto.builder()
-                    .id("util-" + code)
-                    .roomCode(code)
-                    .buildingCode(w.getRoom().getBuildingCode() != null ? w.getRoom().getBuildingCode() : "A")
-                    .floor(w.getRoom().getFloor())
-                    .occupantsCount(w.getRoom().getOccupantsCount())
-                    .status("normal")
-                    .hasAnomaly(false)
-                    .lastReportedAt(w.getRecordedAt())
-                    .build());
-
-            if (w.getMetrics() != null) {
-                item.setHasWaterData(true);
-                item.setWaterM3(item.getWaterM3() + w.getMetrics().getConsumptionM3());
-                item.setEndWaterM3(Math.max(item.getEndWaterM3(), w.getMetrics().getEndM3()));
-                if (item.getStartWaterM3() == 0.0) {
-                    item.setStartWaterM3(w.getMetrics().getStartM3());
-                }
-            }
-
-            if (w.getAiLabel() != null && !"NORMAL".equalsIgnoreCase(w.getAiLabel().getStatus())) {
-                item.setHasAnomaly(true);
-                item.setStatus("anomaly");
-                item.setAnomalyDescription(w.getAiLabel().getNote());
-            }
+        for (UtilityUsageAggregator.RoomUsage w : usage.byRoom(UtilityUsageAggregator.Kind.WATER, filter)) {
+            UtilityRoomItemDto item = map.computeIfAbsent(w.roomCode(), code -> newRoomItem(code, w));
+            item.setHasWaterData(w.hasData());
+            item.setWaterM3(w.consumption());
+            item.setStartWaterM3(w.start());
+            item.setEndWaterM3(w.end());
+            mergeRoomUsage(item, w);
         }
 
         // Tính chi phí
@@ -641,10 +557,36 @@ public class TelemetryService {
         return result;
     }
 
+    private static UtilityRoomItemDto newRoomItem(String code, UtilityUsageAggregator.RoomUsage usage) {
+        return UtilityRoomItemDto.builder()
+                .id("util-" + code)
+                .roomCode(code)
+                .buildingCode(usage.buildingCode() != null ? usage.buildingCode() : "A")
+                .floor(usage.floor())
+                .occupantsCount(usage.occupantsCount())
+                .status("normal")
+                .hasAnomaly(false)
+                .lastReportedAt(usage.lastReportedAt())
+                .build();
+    }
+
+    /** Lần báo số đo gần nhất và trạng thái bất thường gộp từ cả điện lẫn nước. */
+    private static void mergeRoomUsage(UtilityRoomItemDto item, UtilityUsageAggregator.RoomUsage usage) {
+        if (usage.lastReportedAt() != null
+                && (item.getLastReportedAt() == null || usage.lastReportedAt().isAfter(item.getLastReportedAt()))) {
+            item.setLastReportedAt(usage.lastReportedAt());
+        }
+        if (usage.hasAnomaly()) {
+            item.setHasAnomaly(true);
+            item.setStatus("anomaly");
+            item.setAnomalyDescription(usage.anomalyNote());
+        }
+    }
+
     public UtilityRoomDetailDto getRoomDetail(String roomCode) {
         String code = roomCode.toUpperCase();
-        List<ElectricityHourlyReading> elecList = electricityRepository.findByRoom_RoomCodeOrderByRecordedAtDesc(code);
-        List<WaterHourlyReading> waterList = waterRepository.findByRoom_RoomCodeOrderByRecordedAtDesc(code);
+        List<ElectricityHourlyReading> elecList = electricityRepository.findTop24ByRoom_RoomCodeOrderByRecordedAtDesc(code);
+        List<WaterHourlyReading> waterList = waterRepository.findTop24ByRoom_RoomCodeOrderByRecordedAtDesc(code);
 
         ElectricityHourlyReading latestElec = elecList.isEmpty() ? null : elecList.getFirst();
         WaterHourlyReading latestWater = waterList.isEmpty() ? null : waterList.getFirst();

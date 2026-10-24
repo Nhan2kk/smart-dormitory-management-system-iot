@@ -12,6 +12,8 @@ import org.springframework.stereotype.Repository;
 public interface WaterHourlyReadingRepository extends MongoRepository<WaterHourlyReading, String> {
     List<WaterHourlyReading> findByRoom_RoomIdOrderByRecordedAtDesc(String roomId);
     List<WaterHourlyReading> findByRoom_RoomCodeOrderByRecordedAtDesc(String roomCode);
+    /** 24 giờ gần nhất của một phòng (không nạp toàn bộ lịch sử). */
+    List<WaterHourlyReading> findTop24ByRoom_RoomCodeOrderByRecordedAtDesc(String roomCode);
     @Query(value = "{ 'room.roomCode': ?0, 'recordedAt': { '$gte': ?1, '$lt': ?2 } }",
             sort = "{ 'recordedAt': 1 }")
     List<WaterHourlyReading> findMonthlyReadings(

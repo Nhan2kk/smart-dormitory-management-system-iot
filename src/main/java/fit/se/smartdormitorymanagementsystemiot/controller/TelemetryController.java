@@ -68,9 +68,9 @@ public class TelemetryController {
             @RequestBody(required = false) fit.se.smartdormitorymanagementsystemiot.dto.UtilityFilterRequest filter) {
         String code = roomCode != null ? roomCode : (filter != null ? filter.getRoomCode() : "ROOM_01");
         List<ElectricityHourlyReading> electricity = electricityRepository
-                .findByRoom_RoomCodeOrderByRecordedAtDesc(code.toUpperCase());
+                .findTop24ByRoom_RoomCodeOrderByRecordedAtDesc(code.toUpperCase());
         List<WaterHourlyReading> water = waterRepository
-                .findByRoom_RoomCodeOrderByRecordedAtDesc(code.toUpperCase());
+                .findTop24ByRoom_RoomCodeOrderByRecordedAtDesc(code.toUpperCase());
 
         return ResponseEntity.ok(Map.of(
                 "roomCode", code.toUpperCase(),
