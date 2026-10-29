@@ -10,6 +10,9 @@ services:
       - ${BACKEND_ENV_FILE:-../../smart-dormitory-management-system-server/.env.production}
     environment:
       SPRING_PROFILES_ACTIVE: prod
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      OBSERVABILITY_COLLECTOR_STATUS_URL: http://redis-log-collector:24220/api/plugins.json
       AI_SERVICE_URL: http://ai-service:8000/api/sdms/v1
       # Swagger công khai qua Nginx ở /iot, chỉ để xem (ẩn "Try it out").
       SWAGGER_TRY_IT_OUT_METHODS: none
@@ -17,6 +20,8 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:
+      redis:
+        condition: service_healthy
       ai-service:
         condition: service_healthy
       iot-service:
@@ -105,9 +110,71 @@ services:
     networks:
       - sdms-internal
 
+  redis:
+    networks:
+      - sdms-internal
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "96mb", "--maxmemory-policy", "noeviction"]
+    # This transient store is reachable only on the Compose network; never publish 6379 in production.
+    read_only: true
+    tmpfs:
+      - /data:size=16m,mode=1777
+    mem_limit: 160m
+    cpus: 0.5
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    logging:
+      driver: fluentd
+      options:
+        fluentd-address: "127.0.0.1:${OBSERVABILITY_FORWARD_PORT:-24224}"
+        fluentd-async: "true"
+        fluentd-buffer-limit: "4096"
+        fluentd-write-timeout: "1s"
+        tag: redis.server
+        mode: non-blocking
+        max-buffer-size: 1m
+        cache-max-size: 5m
+        cache-max-file: "3"
+
+  redis-log-collector:
+    networks:
+      - sdms-internal
+    build:
+      context: ../../smart-dormitory-management-system-server/deploy/observability
+    image: sdms-redis-log-collector:local
+    env_file:
+      - ${BACKEND_ENV_FILE:-../../smart-dormitory-management-system-server/.env.production}
+    environment:
+      OBSERVABILITY_DEFAULT_ENVIRONMENT: prod
+    ports:
+      - "127.0.0.1:${OBSERVABILITY_FORWARD_PORT:-24224}:24224"
+    volumes:
+      - redis-log-buffer:/fluentd/buffer
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    mem_limit: 256m
+    cpus: 0.5
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "3"
+
 networks:
   sdms-internal:
     driver: bridge
 
 volumes:
+  redis-log-buffer:
   ai-model-store:
