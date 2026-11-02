@@ -20,8 +20,8 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
-import java.util.concurrent.CompletableFuture;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -326,7 +326,7 @@ public class RoomTelemetrySimulationService {
                         .avgVoltageV(usage.avgVoltageV())
                         .maxCurrentA(usage.maxCurrentA())
                         .build())
-                .context(timeContext(zdt))
+                .context(TimeContext.of(zdt))
                 .aiLabel(elecLabel)
                 .createdAt(Instant.now())
                 .build();
@@ -373,17 +373,9 @@ public class RoomTelemetrySimulationService {
                         .avgFlowRateLpm(usage.avgFlowRateLpm())
                         .peakFlowRateLpm(usage.peakFlowRateLpm())
                         .build())
-                .context(timeContext(zdt))
+                .context(TimeContext.of(zdt))
                 .aiLabel(waterLabel)
                 .createdAt(Instant.now())
-                .build();
-    }
-
-    private static TimeContext timeContext(ZonedDateTime zdt) {
-        return TimeContext.builder()
-                .hourOfDay(zdt.getHour())
-                .dayOfWeek(zdt.getDayOfWeek().getValue())
-                .isWeekend(zdt.getDayOfWeek().getValue() >= 6)
                 .build();
     }
 

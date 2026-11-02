@@ -20,6 +20,7 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
@@ -36,7 +37,7 @@ public class AiServiceClient {
     private final long timeoutMs;
 
     public AiServiceClient(
-            @org.springframework.beans.factory.annotation.Autowired(required = false) ObjectMapper objectMapper,
+            @Autowired(required = false) ObjectMapper objectMapper,
             @Value("${app.ai.base-url:http://localhost:8000/api/sdms/v1}") String aiBaseUrl,
             @Value("${app.ai.service-token:}") String serviceToken,
             @Value("${app.ai.timeout-ms:2000}") long timeoutMs) {
@@ -89,11 +90,11 @@ public class AiServiceClient {
                 return objectMapper.readValue(response.body(), AiPredictionResult.class);
             } else {
                 log.warn("AI Service returned HTTP {}: {}, applying fallback", response.statusCode(), response.body());
-                return buildFallback("AI service returned HTTP " + response.statusCode());
+                return fallback();
             }
         } catch (Exception e) {
             log.warn("Failed to contact AI service at {} ({}). Applying rule fallback.", targetUrl, e.getMessage());
-            return buildFallback(e.getMessage());
+            return fallback();
         }
     }
 
@@ -106,41 +107,36 @@ public class AiServiceClient {
                 ? current.getTimestamp().atZone(VN_ZONE)
                 : ZonedDateTime.now(VN_ZONE);
 
-        Map<String, Object> reading = new LinkedHashMap<>();
         var elec = current.getElectricity();
         var water = current.getWater();
-
-        reading.put("consumptionKwh", elec != null && elec.getConsumptionKwh() != null ? elec.getConsumptionKwh() : 0.0);
-        reading.put("peakPowerW", elec != null && elec.getPeakPowerW() != null ? elec.getPeakPowerW() : 0.0);
-        reading.put("avgPowerW", elec != null && elec.getAvgPowerW() != null ? elec.getAvgPowerW() : 0.0);
-        reading.put("minVoltageV", elec != null && elec.getMinVoltageV() != null ? elec.getMinVoltageV() : 220.0);
-        reading.put("avgVoltageV", elec != null && elec.getAvgVoltageV() != null ? elec.getAvgVoltageV() : 220.0);
-        reading.put("maxCurrentA", elec != null && elec.getMaxCurrentA() != null ? elec.getMaxCurrentA() : 0.0);
-
-        reading.put("consumptionM3", water != null && water.getConsumptionM3() != null ? water.getConsumptionM3() : 0.0);
-        reading.put("consumptionLiters", water != null && water.getConsumptionLiters() != null ? water.getConsumptionLiters() : 0.0);
+        Map<String, Object> reading = new LinkedHashMap<>();
+        reading.put("consumptionKwh", valueOr(elec == null ? null : elec.getConsumptionKwh(), 0.0));
+        reading.put("peakPowerW", valueOr(elec == null ? null : elec.getPeakPowerW(), 0.0));
+        reading.put("avgPowerW", valueOr(elec == null ? null : elec.getAvgPowerW(), 0.0));
+        reading.put("minVoltageV", valueOr(elec == null ? null : elec.getMinVoltageV(), 220.0));
+        reading.put("avgVoltageV", valueOr(elec == null ? null : elec.getAvgVoltageV(), 220.0));
+        reading.put("maxCurrentA", valueOr(elec == null ? null : elec.getMaxCurrentA(), 0.0));
+        reading.put("consumptionM3", valueOr(water == null ? null : water.getConsumptionM3(), 0.0));
+        reading.put("consumptionLiters", valueOr(water == null ? null : water.getConsumptionLiters(), 0.0));
         reading.put("activeMinutes", water != null && water.getActiveMinutes() != null ? water.getActiveMinutes() : 0);
-        reading.put("avgFlowRateLpm", water != null && water.getAvgFlowRateLpm() != null ? water.getAvgFlowRateLpm() : 0.0);
-        reading.put("peakFlowRateLpm", water != null && water.getPeakFlowRateLpm() != null ? water.getPeakFlowRateLpm() : 0.0);
-
+        reading.put("avgFlowRateLpm", valueOr(water == null ? null : water.getAvgFlowRateLpm(), 0.0));
+        reading.put("peakFlowRateLpm", valueOr(water == null ? null : water.getPeakFlowRateLpm(), 0.0));
         reading.put("hourOfDay", zdt.getHour());
         reading.put("dayOfWeek", zdt.getDayOfWeek().getValue());
         reading.put("isWeekend", zdt.getDayOfWeek().getValue() >= 6);
         reading.put("timestamp", current.getTimestamp() != null ? current.getTimestamp().toString() : null);
 
         List<Map<String, Object>> historyList = new ArrayList<>();
-        if (history != null) {
-            for (HourlyTelemetryDocument doc : history) {
-                Map<String, Object> item = new LinkedHashMap<>();
-                var hElec = doc.getElectricity();
-                var hWater = doc.getWater();
-                item.put("timestamp", doc.getTimestamp() != null ? doc.getTimestamp().toString() : null);
-                item.put("consumptionKwh", hElec != null && hElec.getConsumptionKwh() != null ? hElec.getConsumptionKwh() : 0.0);
-                item.put("peakPowerW", hElec != null && hElec.getPeakPowerW() != null ? hElec.getPeakPowerW() : 0.0);
-                item.put("consumptionLiters", hWater != null && hWater.getConsumptionLiters() != null ? hWater.getConsumptionLiters() : 0.0);
-                item.put("avgFlowRateLpm", hWater != null && hWater.getAvgFlowRateLpm() != null ? hWater.getAvgFlowRateLpm() : 0.0);
-                historyList.add(item);
-            }
+        for (HourlyTelemetryDocument doc : history != null ? history : List.<HourlyTelemetryDocument>of()) {
+            var hElec = doc.getElectricity();
+            var hWater = doc.getWater();
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("timestamp", doc.getTimestamp() != null ? doc.getTimestamp().toString() : null);
+            item.put("consumptionKwh", valueOr(hElec == null ? null : hElec.getConsumptionKwh(), 0.0));
+            item.put("peakPowerW", valueOr(hElec == null ? null : hElec.getPeakPowerW(), 0.0));
+            item.put("consumptionLiters", valueOr(hWater == null ? null : hWater.getConsumptionLiters(), 0.0));
+            item.put("avgFlowRateLpm", valueOr(hWater == null ? null : hWater.getAvgFlowRateLpm(), 0.0));
+            historyList.add(item);
         }
 
         Map<String, Object> masterContext = new LinkedHashMap<>();
@@ -154,7 +150,12 @@ public class AiServiceClient {
         return root;
     }
 
-    private AiPredictionResult buildFallback(String reason) {
+    private static double valueOr(Double value, double fallback) {
+        return value != null ? value : fallback;
+    }
+
+    /** AI không phản hồi được: không có điểm ML, chỉ dùng luật. */
+    private static AiPredictionResult fallback() {
         return AiPredictionResult.builder()
                 .mlElectricRisk(0.0)
                 .mlWaterRisk(0.0)

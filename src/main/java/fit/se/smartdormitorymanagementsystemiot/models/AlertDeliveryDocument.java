@@ -53,6 +53,19 @@ public class AlertDeliveryDocument {
     @Builder.Default
     private Instant updatedAt = Instant.now();
 
+    /** Cảnh báo mới chờ gửi về server; {@code eventId} đồng thời là id để chống tạo trùng. */
+    public static AlertDeliveryDocument pending(
+            String eventId, String deviceId, String roomCode, String dataSource, DetectionData detection) {
+        return AlertDeliveryDocument.builder()
+                .id(eventId)
+                .eventId(eventId)
+                .deviceId(deviceId)
+                .roomCode(roomCode)
+                .dataSource(dataSource)
+                .detection(detection)
+                .build();
+    }
+
     @Data
     @Builder
     @NoArgsConstructor

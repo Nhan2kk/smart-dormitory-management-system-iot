@@ -59,96 +59,105 @@ public class IotRiskRuleEngineService {
         private boolean triggered;
     }
 
+    /**
+     * Kết quả gom dần trong một lần đánh giá. Mức DANGER ghi đè loại sự cố; mức WARNING chỉ đặt loại sự cố khi
+     * chưa có và không hạ mức DANGER đã ghi nhận.
+     */
+    private static final class Findings {
+        private final List<String> reasons = new ArrayList<>();
+        private double risk;
+        private String type;
+        private String severity = "INFO";
+
+        void danger(double ruleRisk, String incidentType, String reason) {
+            risk = Math.max(risk, ruleRisk);
+            type = incidentType;
+            severity = "DANGER";
+            reasons.add(reason);
+        }
+
+        void warning(double ruleRisk, String incidentType, String reason) {
+            risk = Math.max(risk, ruleRisk);
+            if (type == null) type = incidentType;
+            if (!"DANGER".equals(severity)) severity = "WARNING";
+            reasons.add(reason);
+        }
+
+        RuleEvaluationResult toResult() {
+            boolean triggered = risk >= 0.70;
+            return RuleEvaluationResult.builder()
+                    .ruleRisk(risk)
+                    .incidentType(type)
+                    .severity(triggered ? severity : "INFO")
+                    .reasons(reasons)
+                    .triggered(triggered)
+                    .build();
+        }
+    }
+
     public RuleEvaluationResult evaluate(HourlyTelemetryDocument telemetry) {
-        List<String> reasons = new ArrayList<>();
-        double highestRisk = 0.0;
-        String triggeredType = null;
-        String highestSeverity = "INFO";
+        Findings findings = new Findings();
+        if (telemetry.getElectricity() != null) {
+            checkElectricity(telemetry.getElectricity(), findings);
+        }
+        if (telemetry.getWater() != null) {
+            checkWater(telemetry, findings);
+        }
+        return findings.toResult();
+    }
 
-        var elec = telemetry.getElectricity();
+    /** Quá tải công suất và bất thường điện áp lưới. */
+    private void checkElectricity(HourlyTelemetryDocument.ElectricityReadingData elec, Findings findings) {
+        double peakPower = valueOr(elec.getPeakPowerW(), 0.0);
+        double minVoltage = valueOr(elec.getMinVoltageV(), 220.0);
+        double avgVoltage = valueOr(elec.getAvgVoltageV(), 220.0);
+
+        if (peakPower >= powerOverloadDanger) {
+            findings.danger(1.0, "OVERLOAD", String.format(
+                    "Công suất đỉnh vượt ngưỡng nguy hiểm: %.1fW >= %.1fW (Nguy cơ chập cháy/nhảy CB)",
+                    peakPower, powerOverloadDanger));
+        } else if (peakPower >= powerOverloadWarning) {
+            findings.warning(0.75, "OVERLOAD", String.format(
+                    "Công suất tiêu thụ cao bất thường: %.1fW >= %.1fW", peakPower, powerOverloadWarning));
+        }
+
+        if (minVoltage > 0 && minVoltage < voltageMinDrop) {
+            findings.warning(0.70, "VOLTAGE_DROP", String.format(
+                    "Sụt áp lưới điện: Điện áp thấp nhất %.1fV < %.1fV", minVoltage, voltageMinDrop));
+        } else if (avgVoltage > voltageMaxSpike) {
+            findings.warning(0.80, "VOLTAGE_SPIKE", String.format(
+                    "Quá áp lưới điện: Điện áp trung bình %.1fV > %.1fV (Nguy cơ hỏng thiết bị)",
+                    avgVoltage, voltageMaxSpike));
+        }
+    }
+
+    /** Lưu lượng nước tăng vọt và nước chảy liên tục ban đêm (nghi rò rỉ). */
+    private void checkWater(HourlyTelemetryDocument telemetry, Findings findings) {
         var water = telemetry.getWater();
+        double peakFlow = valueOr(water.getPeakFlowRateLpm(), 0.0);
+        double avgFlow = valueOr(water.getAvgFlowRateLpm(), 0.0);
+        int activeMinutes = water.getActiveMinutes() != null ? water.getActiveMinutes().intValue() : 0;
 
-        // 1. Kiểm tra quá tải điện áp & công suất
-        if (elec != null) {
-            double peakPower = elec.getPeakPowerW() != null ? elec.getPeakPowerW() : 0.0;
-            double avgPower = elec.getAvgPowerW() != null ? elec.getAvgPowerW() : 0.0;
-            double minVoltage = elec.getMinVoltageV() != null ? elec.getMinVoltageV() : 220.0;
-            double avgVoltage = elec.getAvgVoltageV() != null ? elec.getAvgVoltageV() : 220.0;
-
-            if (peakPower >= powerOverloadDanger) {
-                highestRisk = Math.max(highestRisk, 1.0);
-                triggeredType = "OVERLOAD";
-                highestSeverity = "DANGER";
-                reasons.add(String.format("Công suất đỉnh vượt ngưỡng nguy hiểm: %.1fW >= %.1fW (Nguy cơ chập cháy/nhảy CB)",
-                        peakPower, powerOverloadDanger));
-            } else if (peakPower >= powerOverloadWarning) {
-                highestRisk = Math.max(highestRisk, 0.75);
-                if (triggeredType == null) triggeredType = "OVERLOAD";
-                if (!"DANGER".equals(highestSeverity)) highestSeverity = "WARNING";
-                reasons.add(String.format("Công suất tiêu thụ cao bất thường: %.1fW >= %.1fW",
-                        peakPower, powerOverloadWarning));
-            }
-
-            if (minVoltage > 0 && minVoltage < voltageMinDrop) {
-                highestRisk = Math.max(highestRisk, 0.70);
-                if (triggeredType == null) triggeredType = "VOLTAGE_DROP";
-                if (!"DANGER".equals(highestSeverity)) highestSeverity = "WARNING";
-                reasons.add(String.format("Sụt áp lưới điện: Điện áp thấp nhất %.1fV < %.1fV",
-                        minVoltage, voltageMinDrop));
-            } else if (avgVoltage > voltageMaxSpike) {
-                highestRisk = Math.max(highestRisk, 0.80);
-                if (triggeredType == null) triggeredType = "VOLTAGE_SPIKE";
-                if (!"DANGER".equals(highestSeverity)) highestSeverity = "WARNING";
-                reasons.add(String.format("Quá áp lưới điện: Điện áp trung bình %.1fV > %.1fV (Nguy cơ hỏng thiết bị)",
-                        avgVoltage, voltageMaxSpike));
-            }
+        if (peakFlow >= waterFlowSpikeDanger) {
+            findings.danger(0.95, "WATER_ABNORMAL_HIGH", String.format(
+                    "Lưu lượng nước tăng vọt cực lớn: %.1f L/phút >= %.1f L/phút (Nguy cơ vỡ đường ống)",
+                    peakFlow, waterFlowSpikeDanger));
+        } else if (peakFlow >= waterFlowSpikeWarning) {
+            findings.warning(0.75, "WATER_ABNORMAL_HIGH", String.format(
+                    "Lưu lượng nước cao bất thường: %.1f L/phút >= %.1f L/phút", peakFlow, waterFlowSpikeWarning));
         }
 
-        // 2. Kiểm tra lưu lượng nước và rò rỉ ban đêm
-        if (water != null) {
-            double peakFlow = water.getPeakFlowRateLpm() != null ? water.getPeakFlowRateLpm() : 0.0;
-            double avgFlow = water.getAvgFlowRateLpm() != null ? water.getAvgFlowRateLpm() : 0.0;
-            int activeMinutes = water.getActiveMinutes() != null ? water.getActiveMinutes().intValue() : 0;
-
-            if (peakFlow >= waterFlowSpikeDanger) {
-                highestRisk = Math.max(highestRisk, 0.95);
-                triggeredType = "WATER_ABNORMAL_HIGH";
-                highestSeverity = "DANGER";
-                reasons.add(String.format("Lưu lượng nước tăng vọt cực lớn: %.1f L/phút >= %.1f L/phút (Nguy cơ vỡ đường ống)",
-                        peakFlow, waterFlowSpikeDanger));
-            } else if (peakFlow >= waterFlowSpikeWarning) {
-                highestRisk = Math.max(highestRisk, 0.75);
-                if (triggeredType == null) triggeredType = "WATER_ABNORMAL_HIGH";
-                if (!"DANGER".equals(highestSeverity)) highestSeverity = "WARNING";
-                reasons.add(String.format("Lưu lượng nước cao bất thường: %.1f L/phút >= %.1f L/phút",
-                        peakFlow, waterFlowSpikeWarning));
-            }
-
-            // Phân tích rò rỉ ban đêm (1h - 5h sáng)
-            ZonedDateTime zdt = telemetry.getTimestamp() != null
-                    ? telemetry.getTimestamp().atZone(VN_ZONE)
-                    : ZonedDateTime.now(VN_ZONE);
-            int hour = zdt.getHour();
-
-            if (hour >= nightLeakStart && hour <= nightLeakEnd) {
-                if (avgFlow >= waterFlowLeakThreshold && activeMinutes >= nightLeakActiveMinutes) {
-                    highestRisk = Math.max(highestRisk, 0.85);
-                    if (triggeredType == null) triggeredType = "LEAK_SUSPECTED";
-                    if (!"DANGER".equals(highestSeverity)) highestSeverity = "WARNING";
-                    reasons.add(String.format("Nghi vấn rò rỉ nước ban đêm (%02dh-%02dh): Chảy liên tục %d phút với lưu lượng %.2f L/phút",
-                            nightLeakStart, nightLeakEnd, activeMinutes, avgFlow));
-                }
-            }
+        int hour = (telemetry.getTimestamp() != null
+                ? telemetry.getTimestamp().atZone(VN_ZONE) : ZonedDateTime.now(VN_ZONE)).getHour();
+        boolean night = hour >= nightLeakStart && hour <= nightLeakEnd;
+        if (night && avgFlow >= waterFlowLeakThreshold && activeMinutes >= nightLeakActiveMinutes) {
+            findings.warning(0.85, "LEAK_SUSPECTED", String.format(
+                    "Nghi vấn rò rỉ nước ban đêm (%02dh-%02dh): Chảy liên tục %d phút với lưu lượng %.2f L/phút",
+                    nightLeakStart, nightLeakEnd, activeMinutes, avgFlow));
         }
+    }
 
-        boolean triggered = highestRisk >= 0.70;
-
-        return RuleEvaluationResult.builder()
-                .ruleRisk(highestRisk)
-                .incidentType(triggeredType)
-                .severity(triggered ? highestSeverity : "INFO")
-                .reasons(reasons)
-                .triggered(triggered)
-                .build();
+    private static double valueOr(Double value, double fallback) {
+        return value != null ? value : fallback;
     }
 }

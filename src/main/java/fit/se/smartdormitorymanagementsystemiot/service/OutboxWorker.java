@@ -13,6 +13,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -31,7 +32,7 @@ public class OutboxWorker {
 
     public OutboxWorker(
             AlertDeliveryRepository alertDeliveryRepository,
-            @org.springframework.beans.factory.annotation.Autowired(required = false) ObjectMapper objectMapper,
+            @Autowired(required = false) ObjectMapper objectMapper,
             @Value("${app.server.base-url:http://localhost:8080/api/sdms/v1}") String serverBaseUrl,
             @Value("${app.server.service-token}") String serviceToken,
             @Value("${app.iot.outbox.max-retries:5}") int maxRetries) {

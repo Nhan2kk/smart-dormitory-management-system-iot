@@ -2,6 +2,7 @@ package fit.se.smartdormitorymanagementsystemiot.service;
 
 import fit.se.smartdormitorymanagementsystemiot.models.HourlyTelemetryDocument;
 import fit.se.smartdormitorymanagementsystemiot.repository.HourlyTelemetryRepository;
+import java.time.Instant;
 import java.util.List;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -25,8 +26,8 @@ public class TelemetryProcessingWorker {
     public void processPendingTelemetries() {
         List<HourlyTelemetryDocument> pendingList = hourlyTelemetryRepository
                 .findPendingRiskEvaluations(
-                        java.time.Instant.now(),
-                        java.time.Instant.now().minusSeconds(300),
+                        Instant.now(),
+                        Instant.now().minusSeconds(300),
                         PageRequest.of(0, 50));
 
         if (!pendingList.isEmpty()) {
