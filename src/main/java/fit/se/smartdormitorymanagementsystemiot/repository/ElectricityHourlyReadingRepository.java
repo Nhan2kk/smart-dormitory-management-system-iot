@@ -20,5 +20,12 @@ public interface ElectricityHourlyReadingRepository extends MongoRepository<Elec
             String roomCode, Instant from, Instant to);
     Optional<ElectricityHourlyReading> findFirstByRoom_RoomIdOrderByRecordedAtDesc(String roomId);
     Optional<ElectricityHourlyReading> findFirstByRoom_RoomCodeOrderByRecordedAtDesc(String roomCode);
+
+    /** Bản ghi gần nhất trước một mốc: chỉ số đầu kỳ khi chốt (bản ghi cuối của kỳ trước). */
+    Optional<ElectricityHourlyReading> findFirstByRoom_RoomCodeAndRecordedAtLessThanOrderByRecordedAtDesc(
+            String roomCode, Instant before);
+
+    /** Có bản ghi sau mốc chốt chưa (thiết bị đã hoạt động lại sau kỳ không có số đo). */
+    boolean existsByRoom_RoomCodeAndRecordedAtGreaterThan(String roomCode, Instant after);
     List<ElectricityHourlyReading> findByRoom_BuildingCodeAndRecordedAtBetween(String buildingCode, Instant from, Instant to);
 }

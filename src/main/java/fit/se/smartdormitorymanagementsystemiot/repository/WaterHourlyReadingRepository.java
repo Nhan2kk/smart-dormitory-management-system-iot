@@ -20,5 +20,9 @@ public interface WaterHourlyReadingRepository extends MongoRepository<WaterHourl
             String roomCode, Instant from, Instant to);
     Optional<WaterHourlyReading> findFirstByRoom_RoomIdOrderByRecordedAtDesc(String roomId);
     Optional<WaterHourlyReading> findFirstByRoom_RoomCodeOrderByRecordedAtDesc(String roomCode);
+
+    /** Bản ghi gần nhất trước một mốc: chỉ số đầu kỳ khi chốt (bản ghi cuối của kỳ trước). */
+    Optional<WaterHourlyReading> findFirstByRoom_RoomCodeAndRecordedAtLessThanOrderByRecordedAtDesc(
+            String roomCode, Instant before);
     List<WaterHourlyReading> findByRoom_BuildingCodeAndRecordedAtBetween(String buildingCode, Instant from, Instant to);
 }
