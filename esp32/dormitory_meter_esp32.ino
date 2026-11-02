@@ -5,16 +5,18 @@
 #include <Preferences.h>
 #include <time.h>
 #include <math.h>
+#include "mqtt_client.h"
 
-// Cau hinh truc tiep truoc khi nap ESP32. Khong commit file sau khi dien key that.
-#define IOT_WIFI_SSID "Quang Nhan"
-#define IOT_WIFI_PASSWORD "Nhan@0399754203"
-#define IOT_DEVICE_SECRET ""
-#define IOT_TLS_ROOT_CA R"EOF(
------BEGIN CERTIFICATE-----
------END CERTIFICATE-----
-)EOF"
+// Wi-Fi, khoa thiet bi, root CA va mat khau MQTT nam trong secrets.h (copy tu secrets.example.h).
+// Khong commit secrets.h.
+#include "secrets.h"
 
+#ifndef IOT_MQTT_URI
+#define IOT_MQTT_URI "mqtts://sdms-server.duckdns.org:8883"
+#endif
+#ifndef IOT_MQTT_PASSWORD
+#define IOT_MQTT_PASSWORD ""
+#endif
 
 // ============================================================
 // 1. CẤU HÌNH WIFI VÀ BACKEND SERVER
@@ -22,7 +24,7 @@
 const char* WIFI_SSID         = IOT_WIFI_SSID;
 const char* WIFI_PASSWORD     = IOT_WIFI_PASSWORD;
 
-// URL Server chính Spring Boot
+// URL Server chính Spring Boot (HTTPS: đường dự phòng khi MQTT lỗi, hoặc đường chính ở chế độ HTTP_ONLY)
 const char* API_HOURLY_URL    = "https://sdms-server.duckdns.org/api/sdms/v1/iot/telemetry/hourly";
 const char* API_HEARTBEAT_URL = "https://sdms-server.duckdns.org/api/sdms/v1/iot/telemetry/heartbeat";
 const char* API_EMERGENCY_URL = "https://sdms-server.duckdns.org/api/sdms/v1/iot/telemetry/emergency";
@@ -32,13 +34,22 @@ const char* API_RECOVERY_URL  = "https://sdms-server.duckdns.org/api/sdms/v1/iot
 const char* DEVICE_SECRET_KEY = IOT_DEVICE_SECRET;
 const char* TLS_ROOT_CA       = IOT_TLS_ROOT_CA;
 
+// MQTT: username = DEVICE_ID, mật khẩu cấp bằng deploy/mosquitto/manage-device.sh
+const char* MQTT_URI          = IOT_MQTT_URI;
+const char* MQTT_PASSWORD     = IOT_MQTT_PASSWORD;
+const char* MQTT_TOPIC_PREFIX = "sdms/v1";
+
 const char* DEVICE_ID         = "ESP32_IOT_01";
 const char* ROOM_CODE         = "A101";
 const char* BUILDING_CODE     = "A";
 const int   FLOOR_NUMBER      = 1;
 const int   OCCUPANTS_COUNT   = 4;
-const char* FIRMWARE_VERSION  = "v1.2.0-pzem-flow";
-const char* SCHEMA_VERSION    = "1.0.0";
+const char* FIRMWARE_VERSION  = "v1.3.0-mqtt";
+const char* SCHEMA_VERSION    = "1.1.0";
+
+// Kênh gửi: MQTT_WITH_HTTPS_FALLBACK (mặc định), MQTT_ONLY, hoặc HTTP_ONLY để quay về như trước.
+enum class TransportMode { HTTP_ONLY, MQTT_ONLY, MQTT_WITH_HTTPS_FALLBACK };
+constexpr TransportMode TRANSPORT_MODE = TransportMode::MQTT_WITH_HTTPS_FALLBACK;
 
 // ============================================================
 // 2. CẤU HÌNH PHẦN CỨNG THỰC TẾ
@@ -65,6 +76,10 @@ constexpr unsigned long ELECTRIC_MEASURE_INTERVAL_MS = 2000UL;
 constexpr unsigned long SAVE_WATER_TOTAL_INTERVAL_MS = 60000UL;
 constexpr unsigned long WIFI_RETRY_INTERVAL_MS       = 10000UL;
 constexpr unsigned long HTTP_TIMEOUT_MS              = 8000UL;
+constexpr unsigned long SEND_RETRY_INTERVAL_MS       = 60000UL;   // gửi lại khi cả MQTT và HTTPS đều lỗi
+constexpr unsigned long SAFETY_ACK_TIMEOUT_MS        = 5000UL;    // sự cố: chờ ACK ngắn rồi chuyển HTTPS
+constexpr unsigned long HOURLY_ACK_TIMEOUT_MS        = 20000UL;
+constexpr int MQTT_KEEPALIVE_SECONDS                 = 60;
 
 // Khởi tạo phần cứng
 HardwareSerial pzemSerial(2);
@@ -114,10 +129,16 @@ time_t nextHourEndEpoch = 0;
 unsigned long lastHeartbeatTime = 0;
 unsigned long lastWaterTotalSaveTime = 0;
 unsigned long lastWiFiRetryTime = 0;
-unsigned long lastQueueRetryTime = 0;
+
+// Mốc đầu giờ đọc lại từ Flash sau khi khởi động (mất điện giữa giờ thì đo tiếp giờ đó).
+time_t restoredPeriodEpoch = 0;
+double restoredPeriodKwh = 0.0;
+double restoredPeriodLiters = 0.0;
+bool deviceRestartedThisPeriod = false;
 
 // ============================================================
 // 4. HÀNG ĐỢI OFFLINE RING BUFFER (24 BẢN GHI CHO 24 GIỜ)
+// Mọi bản ghi giờ đều vào hàng đợi trước, chỉ xóa khi server xác nhận (ACK MQTT hoặc HTTPS 2xx).
 // ============================================================
 struct OfflineTelemetryRecord {
   char timestamp[30];
@@ -142,14 +163,61 @@ struct OfflineTelemetryRecord {
   int rssi;
 };
 
+constexpr uint8_t RECORD_FLAG_DEVICE_RESTARTED = 0x01;
+
 constexpr int OFFLINE_QUEUE_SIZE = 24;
 OfflineTelemetryRecord offlineQueue[OFFLINE_QUEUE_SIZE];
 // Kept outside the old record layout so queued reports survive a firmware upgrade.
 time_t offlineIntervalStarts[OFFLINE_QUEUE_SIZE] = {};
 time_t offlineIntervalEnds[OFFLINE_QUEUE_SIZE] = {};
+uint8_t offlineRecordFlags[OFFLINE_QUEUE_SIZE] = {};
 int offlineQueueCount = 0;
 int offlineQueueHead = 0;
 constexpr int SAFETY_QUEUE_SIZE = 4;
+
+// ============================================================
+// 5. KÊNH GỬI MQTT + HTTPS DỰ PHÒNG
+// ============================================================
+esp_mqtt_client_handle_t mqttClient = nullptr;
+volatile bool mqttConnected = false;
+char mqttUplinkPrefix[96];
+char mqttAckTopic[96];
+char mqttStatusTopic[96];
+
+struct AckEvent {
+  char messageId[64];
+  char status[16];
+};
+QueueHandle_t ackQueue = nullptr;
+
+// Một bản tin đang chờ ACK; hai làn riêng để sự cố an toàn không phải chờ số đo giờ.
+struct SendLane {
+  bool awaitingAck;
+  char messageId[64];
+  unsigned long sentAt;
+  unsigned long nextAttemptAt;
+  bool fallbackNow;
+};
+SendLane safetyLane = {};
+SendLane hourlyLane = {};
+
+bool usesMqtt() {
+  return TRANSPORT_MODE != TransportMode::HTTP_ONLY && strlen(MQTT_PASSWORD) > 0;
+}
+
+bool allowsHttps() {
+  return TRANSPORT_MODE != TransportMode::MQTT_ONLY || strlen(MQTT_PASSWORD) == 0;
+}
+
+bool clockValid() {
+  return time(nullptr) >= CLOCK_VALID_AFTER;
+}
+
+String nextMessageId() {
+  String id = String(DEVICE_ID) + "-" + String(sequenceNumber++);
+  preferences.putULong("sequence", sequenceNumber);
+  return id;
+}
 
 void enqueueSafetyEvent(const char* url, const String& payload) {
   int count = constrain(preferences.getInt("safetyCount", 0), 0, SAFETY_QUEUE_SIZE);
@@ -158,6 +226,7 @@ void enqueueSafetyEvent(const char* url, const String& payload) {
   if (count == SAFETY_QUEUE_SIZE) {
     slot = head;
     head = (head + 1) % SAFETY_QUEUE_SIZE;
+    Serial.println("[SAFETY] Hang doi su co day, da ghi de su kien cu nhat.");
   } else {
     count++;
   }
@@ -167,10 +236,30 @@ void enqueueSafetyEvent(const char* url, const String& payload) {
   preferences.putInt("safetyHead", head);
 }
 
+bool peekSafetyEvent(String& url, String& body) {
+  int count = constrain(preferences.getInt("safetyCount", 0), 0, SAFETY_QUEUE_SIZE);
+  if (count == 0) return false;
+  int head = constrain(preferences.getInt("safetyHead", 0), 0, SAFETY_QUEUE_SIZE - 1);
+  url = preferences.getString(("safetyUrl" + String(head)).c_str(), "");
+  body = preferences.getString(("safetyBody" + String(head)).c_str(), "");
+  return true;
+}
+
+void dropSafetyHead() {
+  int count = constrain(preferences.getInt("safetyCount", 0), 0, SAFETY_QUEUE_SIZE);
+  if (count == 0) return;
+  int head = constrain(preferences.getInt("safetyHead", 0), 0, SAFETY_QUEUE_SIZE - 1);
+  preferences.remove(("safetyUrl" + String(head)).c_str());
+  preferences.remove(("safetyBody" + String(head)).c_str());
+  preferences.putInt("safetyHead", (head + 1) % SAFETY_QUEUE_SIZE);
+  preferences.putInt("safetyCount", count - 1);
+}
+
 void persistOfflineQueue() {
   preferences.putBytes("offlineQueue", offlineQueue, sizeof(offlineQueue));
   preferences.putBytes("offlineStart", offlineIntervalStarts, sizeof(offlineIntervalStarts));
   preferences.putBytes("offlineEnd", offlineIntervalEnds, sizeof(offlineIntervalEnds));
+  preferences.putBytes("offlineFlags", offlineRecordFlags, sizeof(offlineRecordFlags));
   preferences.putInt("offlineCount", offlineQueueCount);
   preferences.putInt("offlineHead", offlineQueueHead);
 }
@@ -186,7 +275,32 @@ void restoreOfflineQueue() {
     if (preferences.getBytesLength("offlineEnd") == sizeof(offlineIntervalEnds)) {
       preferences.getBytes("offlineEnd", offlineIntervalEnds, sizeof(offlineIntervalEnds));
     }
+    if (preferences.getBytesLength("offlineFlags") == sizeof(offlineRecordFlags)) {
+      preferences.getBytes("offlineFlags", offlineRecordFlags, sizeof(offlineRecordFlags));
+    }
   }
+}
+
+void dropOfflineHead() {
+  if (offlineQueueCount == 0) return;
+  offlineQueueHead = (offlineQueueHead + 1) % OFFLINE_QUEUE_SIZE;
+  offlineQueueCount--;
+  persistOfflineQueue();
+}
+
+// Mốc đầu giờ lưu Flash mỗi giờ một lần: mất điện rồi có điện lại trong cùng giờ thì đo tiếp giờ đó.
+void persistPeriodBaseline() {
+  preferences.putLong64("pStartEp", (int64_t)periodStartEpoch);
+  preferences.putDouble("pStartKwh", periodStartKwh);
+  preferences.putDouble("pStartL", periodStartLiters);
+  preferences.putBool("pKwhValid", periodEnergyBaselineValid);
+}
+
+void restorePeriodBaseline() {
+  if (!preferences.getBool("pKwhValid", false)) return;
+  restoredPeriodEpoch = (time_t)preferences.getLong64("pStartEp", 0);
+  restoredPeriodKwh = preferences.getDouble("pStartKwh", 0.0);
+  restoredPeriodLiters = preferences.getDouble("pStartL", 0.0);
 }
 
 void IRAM_ATTR pulseCounter() {
@@ -229,18 +343,39 @@ void formatUtc(time_t epoch, char* buffer, size_t size) {
   strftime(buffer, size, "%Y-%m-%dT%H:%M:%SZ", &utcTime);
 }
 
+double currentMeterKwh() {
+  if (electricDataValid) return energyKwh;
+  float meterEnergy = pzem.energy();
+  return isnan(meterEnergy) ? NAN : (double)meterEnergy;
+}
+
 void beginWallClockPeriod(time_t epoch) {
-  periodStartEpoch = epoch;
-  nextHourEndEpoch = (epoch / HOUR_SECONDS + 1) * HOUR_SECONDS;
-  periodStartLiters = totalLiters;
-  periodEnergyBaselineValid = false;
-  if (electricDataValid) {
-    periodStartKwh = energyKwh;
+  // Khởi động lại trong cùng giờ đã lưu: đo tiếp giờ đó để bản ghi giờ đủ kWh.
+  if (restoredPeriodEpoch > 0 && restoredPeriodEpoch <= epoch
+      && restoredPeriodEpoch / HOUR_SECONDS == epoch / HOUR_SECONDS) {
+    double meter = currentMeterKwh();
+    periodStartEpoch = restoredPeriodEpoch;
+    nextHourEndEpoch = (restoredPeriodEpoch / HOUR_SECONDS + 1) * HOUR_SECONDS;
+    periodStartLiters = restoredPeriodLiters <= totalLiters ? restoredPeriodLiters : totalLiters;
+    // Chỉ số nhỏ hơn mốc đã lưu nghĩa là công tơ bị reset: lấy chỉ số hiện tại làm mốc.
+    periodStartKwh = (!isnan(meter) && meter + 0.001 < restoredPeriodKwh) ? meter : restoredPeriodKwh;
     periodEnergyBaselineValid = true;
+    deviceRestartedThisPeriod = true;
+    restoredPeriodEpoch = 0;
+    Serial.printf("[CLOCK] Khoi dong lai trong gio, do tiep tu %ld (moc %.3f kWh)\n",
+                  (long)periodStartEpoch, periodStartKwh);
   } else {
-    float meterEnergy = pzem.energy();
-    if (!isnan(meterEnergy)) {
-      periodStartKwh = meterEnergy;
+    // Sang giờ khác: phần điện của giờ bị gián đoạn không gửi theo giờ; khi chốt kỳ server vẫn tính
+    // theo chỉ số công tơ cộng dồn nên không thiếu kWh.
+    restoredPeriodEpoch = 0;
+    deviceRestartedThisPeriod = false;
+    periodStartEpoch = epoch;
+    nextHourEndEpoch = (epoch / HOUR_SECONDS + 1) * HOUR_SECONDS;
+    periodStartLiters = totalLiters;
+    periodEnergyBaselineValid = false;
+    double meter = currentMeterKwh();
+    if (!isnan(meter)) {
+      periodStartKwh = meter;
       periodEnergyBaselineValid = true;
     }
   }
@@ -254,13 +389,15 @@ void beginWallClockPeriod(time_t epoch) {
   peakFlowRateLpm = 0.0;
   sumFlowRateLpm = 0.0;
   waterSampleCount = 0;
+  persistPeriodBaseline();
   Serial.printf("[CLOCK] Bat dau khoang do luc %ld, chot luc %ld\n",
                 (long)periodStartEpoch, (long)nextHourEndEpoch);
 }
 
-bool postJson(const char* url, const String& jsonPayload) {
+// Trả về mã HTTP; 0 nếu chưa gửi được (chưa có mạng/đồng hồ/CA).
+int postJson(const char* url, const String& jsonPayload) {
   if (WiFi.status() != WL_CONNECTED) {
-    return false;
+    return 0;
   }
 
   HTTPClient http;
@@ -272,13 +409,13 @@ bool postJson(const char* url, const String& jsonPayload) {
   bool beginSuccess = false;
 
   if (isHttps) {
-    if (time(nullptr) < 1700000000) {
+    if (!clockValid()) {
       Serial.println("[TLS] Dang cho dong bo NTP truoc khi xac thuc chung chi.");
-      return false;
+      return 0;
     }
     if (strlen(TLS_ROOT_CA) == 0) {
       Serial.println("[TLS] Chua cau hinh root CA trong secrets.h; tu choi ket noi khong an toan.");
-      return false;
+      return 0;
     }
     clientSecure.setCACert(TLS_ROOT_CA);
     beginSuccess = http.begin(clientSecure, url);
@@ -287,42 +424,213 @@ bool postJson(const char* url, const String& jsonPayload) {
   }
 
   if (!beginSuccess) {
-    return false;
+    return 0;
   }
 
   http.addHeader("Content-Type", "application/json");
   http.addHeader("X-Device-Key", DEVICE_SECRET_KEY);
 
   int httpCode = http.POST(jsonPayload);
-  bool success = (httpCode >= 200 && httpCode < 300);
-  if (success) {
+  if (httpCode >= 200 && httpCode < 300) {
     Serial.printf("[HTTP %d] POST %s thanh cong!\n", httpCode, url);
   } else {
     Serial.printf("[HTTP %d] POST %s that bai: %s\n", httpCode, url, http.getString().c_str());
   }
   http.end();
-  return success;
+  return httpCode;
 }
 
-void flushSafetyEvents() {
-  int count = constrain(preferences.getInt("safetyCount", 0), 0, SAFETY_QUEUE_SIZE);
-  int head = constrain(preferences.getInt("safetyHead", 0), 0, SAFETY_QUEUE_SIZE - 1);
-  while (count > 0 && WiFi.status() == WL_CONNECTED) {
-    String urlKey = "safetyUrl" + String(head);
-    String bodyKey = "safetyBody" + String(head);
-    String url = preferences.getString(urlKey.c_str(), "");
-    String body = preferences.getString(bodyKey.c_str(), "");
-    if (url.isEmpty() || body.isEmpty() || !postJson(url.c_str(), body)) {
+// 2xx: đã lưu. 400/404/409/422: dữ liệu/thiết bị sai, gửi lại vô ích. Còn lại (401, 5xx, lỗi mạng): giữ lại.
+bool isFinalHttpResult(int httpCode) {
+  return (httpCode >= 200 && httpCode < 300)
+      || httpCode == 400 || httpCode == 404 || httpCode == 409 || httpCode == 422;
+}
+
+// ---------------------------- MQTT ----------------------------
+
+bool extractJsonString(const char* json, int length, const char* key, char* out, size_t outSize) {
+  String source(json, length);
+  String marker = String("\"") + key + "\":\"";
+  int start = source.indexOf(marker);
+  if (start < 0) return false;
+  start += marker.length();
+  int end = source.indexOf('"', start);
+  if (end < 0 || (size_t)(end - start) >= outSize) return false;
+  source.substring(start, end).toCharArray(out, outSize);
+  return true;
+}
+
+// Chạy trong task của esp-mqtt: chỉ chuyển ACK sang loop() qua hàng đợi, không đụng Flash ở đây.
+void onMqttEvent(void* handlerArgs, esp_event_base_t base, int32_t eventId, void* eventData) {
+  esp_mqtt_event_handle_t event = static_cast<esp_mqtt_event_handle_t>(eventData);
+  switch ((esp_mqtt_event_id_t)eventId) {
+    case MQTT_EVENT_CONNECTED:
+      mqttConnected = true;
+      esp_mqtt_client_subscribe(event->client, mqttAckTopic, 1);
+      esp_mqtt_client_publish(event->client, mqttStatusTopic, "online", 0, 1, 1);
+      break;
+    case MQTT_EVENT_DISCONNECTED:
+      mqttConnected = false;
+      break;
+    case MQTT_EVENT_DATA: {
+      if (event->current_data_offset != 0 || event->data_len != event->total_data_len) break;
+      if (event->topic_len != (int)strlen(mqttAckTopic)
+          || strncmp(event->topic, mqttAckTopic, event->topic_len) != 0) break;
+      AckEvent ack = {};
+      if (extractJsonString(event->data, event->data_len, "messageId", ack.messageId, sizeof(ack.messageId))
+          && extractJsonString(event->data, event->data_len, "status", ack.status, sizeof(ack.status))) {
+        xQueueSend(ackQueue, &ack, 0);
+      }
       break;
     }
-    preferences.remove(urlKey.c_str());
-    preferences.remove(bodyKey.c_str());
-    head = (head + 1) % SAFETY_QUEUE_SIZE;
-    count--;
-    preferences.putInt("safetyCount", count);
-    preferences.putInt("safetyHead", head);
+    default:
+      break;
   }
 }
+
+void startMqttIfReady() {
+  if (mqttClient != nullptr || !usesMqtt() || WiFi.status() != WL_CONNECTED || !clockValid()) return;
+  if (strlen(TLS_ROOT_CA) == 0) return;
+
+  esp_mqtt_client_config_t config = {};
+  config.broker.address.uri = MQTT_URI;
+  config.broker.verification.certificate = TLS_ROOT_CA;
+  config.credentials.client_id = DEVICE_ID;
+  config.credentials.username = DEVICE_ID;
+  config.credentials.authentication.password = MQTT_PASSWORD;
+  config.session.keepalive = MQTT_KEEPALIVE_SECONDS;
+  // Giữ phiên để ACK QoS 1 gửi trong lúc mất kết nối vẫn tới được thiết bị.
+  config.session.disable_clean_session = true;
+  // Mất điện/mất mạng: broker tự phát "offline" (giữ lại) cho Backend.
+  config.session.last_will.topic = mqttStatusTopic;
+  config.session.last_will.msg = "offline";
+  config.session.last_will.msg_len = 7;
+  config.session.last_will.qos = 1;
+  config.session.last_will.retain = 1;
+  config.network.reconnect_timeout_ms = 10000;
+  config.network.timeout_ms = 10000;
+
+  mqttClient = esp_mqtt_client_init(&config);
+  if (mqttClient == nullptr) {
+    Serial.println("[MQTT] Khong khoi tao duoc client, dung HTTPS.");
+    return;
+  }
+  esp_mqtt_client_register_event(mqttClient, MQTT_EVENT_ANY, onMqttEvent, nullptr);
+  esp_mqtt_client_start(mqttClient);
+  Serial.printf("[MQTT] Dang ket noi %s\n", MQTT_URI);
+}
+
+bool mqttPublish(const char* kind, const String& payload) {
+  if (mqttClient == nullptr || !mqttConnected) return false;
+  String topic = String(mqttUplinkPrefix) + kind;
+  int id = esp_mqtt_client_publish(mqttClient, topic.c_str(), payload.c_str(), payload.length(), 1, 0);
+  if (id < 0) {
+    Serial.printf("[MQTT] Publish %s that bai\n", kind);
+    return false;
+  }
+  return true;
+}
+
+const char* kindFromUrl(const String& url) {
+  if (url.endsWith("/emergency")) return "emergency";
+  if (url.endsWith("/recovery")) return "recovery";
+  return "hourly";
+}
+
+bool hasMessageId(const String& body, char* out, size_t outSize) {
+  return extractJsonString(body.c_str(), body.length(), "messageId", out, outSize);
+}
+
+bool isFinalAck(const char* status) {
+  return strcmp(status, "ACCEPTED") == 0 || strcmp(status, "DUPLICATE") == 0 || strcmp(status, "REJECTED") == 0;
+}
+
+void processAcks() {
+  if (ackQueue == nullptr) return;
+  AckEvent ack;
+  while (xQueueReceive(ackQueue, &ack, 0) == pdTRUE) {
+    if (!isFinalAck(ack.status)) continue;
+    if (safetyLane.awaitingAck && strcmp(ack.messageId, safetyLane.messageId) == 0) {
+      Serial.printf("[ACK] %s %s\n", ack.messageId, ack.status);
+      safetyLane.awaitingAck = false;
+      dropSafetyHead();
+    } else if (hourlyLane.awaitingAck && strcmp(ack.messageId, hourlyLane.messageId) == 0) {
+      Serial.printf("[ACK] %s %s\n", ack.messageId, ack.status);
+      hourlyLane.awaitingAck = false;
+      dropOfflineHead();
+    }
+  }
+}
+
+// Gửi bản tin đầu hàng đợi của một làn: MQTT trước, quá hạn ACK thì HTTPS, lỗi cả hai thì chờ lần sau.
+// Trả về true khi bản tin đã xong (được xác nhận qua HTTPS) để làn xóa khỏi hàng đợi.
+bool sendFromLane(SendLane& lane, const char* kind, const char* url, const String& body,
+                  unsigned long ackTimeoutMs, unsigned long now) {
+  if (lane.awaitingAck) {
+    if (now - lane.sentAt < ackTimeoutMs) return false;
+    Serial.printf("[MQTT] Chua nhan ACK %s sau %lu ms\n", lane.messageId, ackTimeoutMs);
+    lane.awaitingAck = false;
+    lane.fallbackNow = allowsHttps();
+    if (!lane.fallbackNow) lane.nextAttemptAt = now + SEND_RETRY_INTERVAL_MS;
+  }
+  if (!lane.fallbackNow && (long)(now - lane.nextAttemptAt) < 0) return false;
+
+  char messageId[64] = "";
+  bool tracked = hasMessageId(body, messageId, sizeof(messageId));
+  if (!lane.fallbackNow && usesMqtt() && mqttConnected && tracked && mqttPublish(kind, body)) {
+    strncpy(lane.messageId, messageId, sizeof(lane.messageId) - 1);
+    lane.messageId[sizeof(lane.messageId) - 1] = '\0';
+    lane.sentAt = now;
+    lane.awaitingAck = true;
+    return false;
+  }
+
+  lane.fallbackNow = false;
+  if (allowsHttps()) {
+    int httpCode = postJson(url, body);
+    if (isFinalHttpResult(httpCode)) return true;
+  }
+  lane.nextAttemptAt = now + SEND_RETRY_INTERVAL_MS;
+  return false;
+}
+
+String serializeTelemetryRecord(const OfflineTelemetryRecord& rec, bool isBackfill,
+                                time_t intervalStart, time_t intervalEnd, uint8_t flags);
+
+// Làn tới lượt xử lý chưa (hết hạn chờ ACK, cần chuyển HTTPS, hoặc đến giờ thử lại) — kiểm tra trước để
+// không dựng JSON/đọc Flash ở mỗi vòng loop().
+bool laneDue(const SendLane& lane, unsigned long ackTimeoutMs, unsigned long now) {
+  if (lane.awaitingAck) return now - lane.sentAt >= ackTimeoutMs;
+  return lane.fallbackNow || (long)(now - lane.nextAttemptAt) >= 0;
+}
+
+void pumpOutbox(unsigned long now) {
+  processAcks();
+  if (WiFi.status() != WL_CONNECTED || !clockValid()) return;
+
+  String url;
+  String body;
+  if (laneDue(safetyLane, SAFETY_ACK_TIMEOUT_MS, now) && peekSafetyEvent(url, body)) {
+    if (url.isEmpty() || body.isEmpty()) {
+      dropSafetyHead();
+    } else if (sendFromLane(safetyLane, kindFromUrl(url), url.c_str(), body, SAFETY_ACK_TIMEOUT_MS, now)) {
+      dropSafetyHead();
+    }
+  }
+
+  if (offlineQueueCount > 0 && laneDue(hourlyLane, HOURLY_ACK_TIMEOUT_MS, now)) {
+    const OfflineTelemetryRecord& rec = offlineQueue[offlineQueueHead];
+    const bool isBackfill = offlineIntervalEnds[offlineQueueHead] < periodStartEpoch;
+    String json = serializeTelemetryRecord(rec, isBackfill, offlineIntervalStarts[offlineQueueHead],
+                                           offlineIntervalEnds[offlineQueueHead],
+                                           offlineRecordFlags[offlineQueueHead]);
+    if (sendFromLane(hourlyLane, "hourly", API_HOURLY_URL, json, HOURLY_ACK_TIMEOUT_MS, now)) {
+      dropOfflineHead();
+    }
+  }
+}
+
+// ---------------------------- Bản tin ----------------------------
 
 void sendHeartbeat() {
   Serial.println("\n[HEARTBEAT] Gui heartbeat 15 phut...");
@@ -336,73 +644,81 @@ void sendHeartbeat() {
   json += "\"sensorReadOk\":" + String(electricDataValid ? "true" : "false");
   json += "}";
 
-  postJson(API_HEARTBEAT_URL, json);
+  // Heartbeat không cần ACK hay gửi bù: mất một lần thì lần sau bù.
+  if (!(usesMqtt() && mqttPublish("heartbeat", json)) && allowsHttps()) {
+    postJson(API_HEARTBEAT_URL, json);
+  }
 }
 
-void sendEmergencyEvent(const char* type, const char* message) {
-  Serial.printf("\n[EMERGENCY] Kich hoat su co khan cap: %s (%s)\n", type, message);
+String safetyEventJson(const char* type, const char* extraKey, const char* extraValue) {
   String json = "{";
+  json += "\"messageId\":\"" + nextMessageId() + "\",";
+  json += "\"schemaVersion\":\"" + String(SCHEMA_VERSION) + "\",";
+  json += "\"timeSynced\":" + String(clockValid() ? "true" : "false") + ",";
   json += "\"deviceId\":\"" + String(DEVICE_ID) + "\",";
   json += "\"roomCode\":\"" + String(ROOM_CODE) + "\",";
   json += "\"type\":\"" + String(type) + "\",";
-  json += "\"severity\":\"DANGER\",";
-  json += "\"message\":\"" + String(message) + "\",";
+  json += String("\"") + extraKey + "\":\"" + String(extraValue) + "\",";
   json += "\"voltage\":" + String(voltage, 1) + ",";
   json += "\"power\":" + String(power, 1) + ",";
   json += "\"flowRate\":" + String(flowRate, 2);
   json += "}";
+  return json;
+}
+
+void sendEmergencyEvent(const char* type, const char* message) {
+  Serial.printf("\n[EMERGENCY] Kich hoat su co khan cap: %s (%s)\n", type, message);
+  String json = safetyEventJson(type, "message", message);
+  json.replace("\"type\":", "\"severity\":\"DANGER\",\"type\":");
 
   inEmergencyState = true;
   strncpy(currentEmergencyType, type, sizeof(currentEmergencyType) - 1);
   currentEmergencyType[sizeof(currentEmergencyType) - 1] = '\0';
   emergencyTriggeredAt = millis();
   normalMetricSince = 0;
-  if (!postJson(API_EMERGENCY_URL, json)) {
-    enqueueSafetyEvent(API_EMERGENCY_URL, json);
-  }
+  // Lưu Flash trước rồi gửi ngay ở vòng lặp: mất điện/mất mạng vẫn không mất sự kiện.
+  enqueueSafetyEvent(API_EMERGENCY_URL, json);
+  pumpOutbox(millis());
 }
 
 void sendRecoveryEvent(const char* reason) {
   Serial.printf("\n[RECOVERY] Gui su kien phuc hoi: %s\n", reason);
-  String json = "{";
-  json += "\"deviceId\":\"" + String(DEVICE_ID) + "\",";
-  json += "\"roomCode\":\"" + String(ROOM_CODE) + "\",";
-  json += "\"type\":\"" + String(currentEmergencyType) + "\",";
-  json += "\"reason\":\"" + String(reason) + "\",";
-  json += "\"voltage\":" + String(voltage, 1) + ",";
-  json += "\"power\":" + String(power, 1) + ",";
-  json += "\"flowRate\":" + String(flowRate, 2);
-  json += "}";
+  String json = safetyEventJson(currentEmergencyType, "reason", reason);
 
   inEmergencyState = false;
-  if (!postJson(API_RECOVERY_URL, json)) {
-    enqueueSafetyEvent(API_RECOVERY_URL, json);
-  }
+  enqueueSafetyEvent(API_RECOVERY_URL, json);
   currentEmergencyType[0] = '\0';
+  pumpOutbox(millis());
 }
 
-void enqueueOfflineRecord(const OfflineTelemetryRecord& rec, time_t intervalStart, time_t intervalEnd) {
+void enqueueOfflineRecord(const OfflineTelemetryRecord& rec, time_t intervalStart, time_t intervalEnd,
+                          uint8_t flags) {
   if (offlineQueueCount < OFFLINE_QUEUE_SIZE) {
     int tail = (offlineQueueHead + offlineQueueCount) % OFFLINE_QUEUE_SIZE;
     offlineQueue[tail] = rec;
     offlineIntervalStarts[tail] = intervalStart;
     offlineIntervalEnds[tail] = intervalEnd;
+    offlineRecordFlags[tail] = flags;
     offlineQueueCount++;
-    Serial.printf("[OFFLINE] Da luu ban ghi vao hang doi (%d/%d)\n", offlineQueueCount, OFFLINE_QUEUE_SIZE);
+    Serial.printf("[QUEUE] Da luu ban ghi vao hang doi (%d/%d)\n", offlineQueueCount, OFFLINE_QUEUE_SIZE);
   } else {
-    // Ring buffer ghi đè phần tử cũ nhất
+    // Ring buffer ghi đè phần tử cũ nhất (đang chờ ACK thì bỏ chờ, ACK cũ không còn khớp).
+    if (hourlyLane.awaitingAck) hourlyLane.awaitingAck = false;
     offlineQueue[offlineQueueHead] = rec;
     offlineIntervalStarts[offlineQueueHead] = intervalStart;
     offlineIntervalEnds[offlineQueueHead] = intervalEnd;
+    offlineRecordFlags[offlineQueueHead] = flags;
     offlineQueueHead = (offlineQueueHead + 1) % OFFLINE_QUEUE_SIZE;
-    Serial.println("[OFFLINE] Hang doi day, da ghi de ban ghi cu nhat.");
+    Serial.println("[QUEUE] Hang doi day, da ghi de ban ghi cu nhat.");
   }
   persistOfflineQueue();
 }
 
 String serializeTelemetryRecord(const OfflineTelemetryRecord& rec, bool isBackfill,
-                                time_t intervalStart, time_t intervalEnd) {
+                                time_t intervalStart, time_t intervalEnd, uint8_t flags) {
+  String qualityFlags = "";
   String json = "{";
+  json += "\"messageId\":\"" + String(DEVICE_ID) + "-" + String(rec.seq) + "\",";
   json += "\"deviceId\":\"" + String(DEVICE_ID) + "\",";
   json += "\"timestamp\":\"" + String(rec.timestamp) + "\",";
   if (intervalStart > 0 && intervalEnd > intervalStart) {
@@ -412,16 +728,24 @@ String serializeTelemetryRecord(const OfflineTelemetryRecord& rec, bool isBackfi
     json += "\"intervalEnd\":\"" + String(rec.timestamp) + "\",";
     const time_t duration = intervalEnd - intervalStart;
     if (duration < HOUR_SECONDS - 50) {
-      json += "\"qualityFlags\":[\"PARTIAL_INTERVAL\"],";
+      qualityFlags += "\"PARTIAL_INTERVAL\"";
     } else if (duration > HOUR_SECONDS + 50) {
-      json += "\"qualityFlags\":[\"LONG_INTERVAL\"],";
+      qualityFlags += "\"LONG_INTERVAL\"";
     }
+  }
+  if (flags & RECORD_FLAG_DEVICE_RESTARTED) {
+    if (qualityFlags.length() > 0) qualityFlags += ",";
+    qualityFlags += "\"DEVICE_RESTARTED\"";
+  }
+  if (qualityFlags.length() > 0) {
+    json += "\"qualityFlags\":[" + qualityFlags + "],";
   }
   json += "\"roomCode\":\"" + String(ROOM_CODE) + "\",";
   json += "\"buildingCode\":\"" + String(BUILDING_CODE) + "\",";
   json += "\"floor\":" + String(FLOOR_NUMBER) + ",";
   json += "\"occupantsCount\":" + String(OCCUPANTS_COUNT) + ",";
   json += "\"schemaVersion\":\"" + String(SCHEMA_VERSION) + "\",";
+  json += "\"timeSynced\":true,";
   json += "\"sequenceNumber\":" + String(rec.seq) + ",";
   json += "\"firmwareVersion\":\"" + String(FIRMWARE_VERSION) + "\",";
   json += "\"rssi\":" + String(rec.rssi) + ",";
@@ -462,29 +786,6 @@ String serializeTelemetryRecord(const OfflineTelemetryRecord& rec, bool isBackfi
   json += "\"totalLiters\":" + String(rec.endM3 * 1000.0, 2);
   json += "}";
   return json;
-}
-
-void flushOfflineQueue() {
-  if (offlineQueueCount == 0 || WiFi.status() != WL_CONNECTED) {
-    return;
-  }
-
-  Serial.printf("\n[OFFLINE] Dang gui bu %d ban ghi tu hang doi...\n", offlineQueueCount);
-  while (offlineQueueCount > 0) {
-    OfflineTelemetryRecord rec = offlineQueue[offlineQueueHead];
-    String json = serializeTelemetryRecord(rec, true,
-                                           offlineIntervalStarts[offlineQueueHead],
-                                           offlineIntervalEnds[offlineQueueHead]);
-    if (postJson(API_HOURLY_URL, json)) {
-      offlineQueueHead = (offlineQueueHead + 1) % OFFLINE_QUEUE_SIZE;
-      offlineQueueCount--;
-      persistOfflineQueue();
-      delay(200); // Tránh nghẽn server
-    } else {
-      Serial.println("[OFFLINE] Gui bu gap loi, tiep tuc luu hang doi.");
-      break;
-    }
-  }
 }
 
 void measureWater(unsigned long now) {
@@ -546,6 +847,7 @@ void measureElectric(unsigned long now) {
   if (periodStartEpoch != 0 && !periodEnergyBaselineValid) {
     periodStartKwh = measuredEnergy;
     periodEnergyBaselineValid = true;
+    persistPeriodBaseline();
   }
   frequency = isnan(measuredFrequency) ? 0.0F : measuredFrequency;
   powerFactor = isnan(measuredPowerFactor) ? 0.0F : measuredPowerFactor;
@@ -629,24 +931,18 @@ void sendHourlyReport(time_t intervalEndEpoch) {
   record.sensorReadOk = electricDataValid;
   record.rssi = WiFi.RSSI();
 
-  String json = serializeTelemetryRecord(record, false, periodStartEpoch, intervalEndEpoch);
+  const uint8_t flags = deviceRestartedThisPeriod ? RECORD_FLAG_DEVICE_RESTARTED : 0;
   Serial.println("[PAYLOAD]");
-  Serial.println(json);
+  Serial.println(serializeTelemetryRecord(record, false, periodStartEpoch, intervalEndEpoch, flags));
 
-  bool sentSuccess = postJson(API_HOURLY_URL, json);
-  if (sentSuccess) {
-    Serial.println("Gui thanh cong bao cao dinh ky!");
-    // Flush buffered records if any
-    flushOfflineQueue();
-  } else {
-    Serial.println("Gui that bai! Luu vao hang doi offline ring-buffer de gui bu.");
-    enqueueOfflineRecord(record, periodStartEpoch, intervalEndEpoch);
-  }
+  // Lưu Flash trước, chỉ xóa khi server xác nhận (ACK MQTT hoặc HTTPS 2xx).
+  enqueueOfflineRecord(record, periodStartEpoch, intervalEndEpoch, flags);
 
   // Chốt điểm đầu cho chu kỳ tiếp theo
   periodStartKwh = currentKwh;
   periodStartLiters = currentLiters;
   periodEnergyBaselineValid = electricDataValid;
+  deviceRestartedThisPeriod = false;
 
   peakPowerW = 0.0;
   sumPowerW = 0.0;
@@ -679,7 +975,13 @@ void setup() {
   totalLiters = preferences.getFloat("totalLiters", 0.0F);
   sequenceNumber = preferences.getULong("sequence", 1);
   restoreOfflineQueue();
+  restorePeriodBaseline();
   Serial.printf("Khoi phuc tong nuoc tu Flash: %.3f L\n", totalLiters);
+
+  snprintf(mqttUplinkPrefix, sizeof(mqttUplinkPrefix), "%s/devices/%s/up/", MQTT_TOPIC_PREFIX, DEVICE_ID);
+  snprintf(mqttAckTopic, sizeof(mqttAckTopic), "%s/devices/%s/ack", MQTT_TOPIC_PREFIX, DEVICE_ID);
+  snprintf(mqttStatusTopic, sizeof(mqttStatusTopic), "%s/devices/%s/status", MQTT_TOPIC_PREFIX, DEVICE_ID);
+  ackQueue = xQueueCreate(8, sizeof(AckEvent));
 
   pinMode(FLOW_SENSOR_PIN, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(FLOW_SENSOR_PIN), pulseCounter, FALLING);
@@ -689,10 +991,7 @@ void setup() {
   configTime(7 * 3600, 0, "pool.ntp.org", "time.google.com");
   if (WiFi.status() == WL_CONNECTED) {
     struct tm timeInfo;
-    if (getLocalTime(&timeInfo, 10000)) {
-      flushSafetyEvents();
-      flushOfflineQueue();
-    }
+    getLocalTime(&timeInfo, 10000);
   }
 
   const unsigned long now = millis();
@@ -708,8 +1007,9 @@ void setup() {
     periodStartKwh = initEnergy;
   }
 
-  Serial.printf("Device: %s | Phong: %s | Chot du lieu moi dau gio VN | Heartbeat: 15 phut\n",
-                DEVICE_ID, ROOM_CODE);
+  Serial.printf("Device: %s | Phong: %s | Chot du lieu moi dau gio VN | Heartbeat: 15 phut | Kenh: %s\n",
+                DEVICE_ID, ROOM_CODE,
+                usesMqtt() ? (allowsHttps() ? "MQTT + HTTPS du phong" : "MQTT") : "HTTPS");
 }
 
 void loop() {
@@ -734,6 +1034,7 @@ void loop() {
       sendHourlyReport(completedHourEnd);
       periodStartEpoch = completedHourEnd;
       nextHourEndEpoch = completedHourEnd + HOUR_SECONDS;
+      persistPeriodBaseline();
     }
   }
 
@@ -741,20 +1042,13 @@ void loop() {
   if (WiFi.status() != WL_CONNECTED && now - lastWiFiRetryTime >= WIFI_RETRY_INTERVAL_MS) {
     lastWiFiRetryTime = now;
     connectWiFi();
-    if (WiFi.status() == WL_CONNECTED) {
-      flushSafetyEvents();
-      flushOfflineQueue();
-    }
   }
 
-  if (WiFi.status() == WL_CONNECTED && time(nullptr) >= 1700000000
-      && now - lastQueueRetryTime >= 60000UL) {
-    lastQueueRetryTime = now;
-    flushSafetyEvents();
-    flushOfflineQueue();
-  }
+  // 5. MQTT (esp-mqtt tự kết nối lại) và gửi hàng đợi: sự cố trước, số đo giờ sau
+  startMqttIfReady();
+  pumpOutbox(now);
 
-  // 5. Gửi Heartbeat mỗi 15 phút
+  // 6. Gửi Heartbeat mỗi 15 phút
   if (now - lastHeartbeatTime >= HEARTBEAT_INTERVAL_MS) {
     lastHeartbeatTime = now;
     sendHeartbeat();

@@ -1,96 +1,78 @@
-# Hướng Dẫn Nạp Code & Vận Hành ESP32 - Đo Điện Nước Theo Giờ
+# ESP32 đo điện nước theo giờ
 
-Tài liệu này hướng dẫn nạp chương trình [dormitory_meter_esp32.ino](file:///d:/TAI_LIEU_HK9/KLTN/smart-dormitory-management-system/smart-dormitory-management-system-iot/esp32/dormitory_meter_esp32.ino) cho vi điều khiển ESP32 để đo và gửi dữ liệu điện nước về hệ thống SDMS lưu trữ trên MongoDB.
+Firmware [dormitory_meter_esp32.ino](dormitory_meter_esp32.ino) đọc công tơ PZEM-004T v3 và cảm biến nước YF-S201,
+chốt số đo mỗi giờ (giờ Việt Nam), gửi về SDMS qua **MQTT/TLS** (chính) với **HTTPS** dự phòng, và phát hiện sự cố
+quá tải/rò rỉ để gửi ngay.
 
----
+## 1. Chuẩn bị
 
-## 1. Chuẩn bị phần mềm trên máy tính
+1. Arduino IDE 2.x, thêm board ESP32 của Espressif (đã kiểm tra với core **esp32 3.3.11**):
+   *File → Preferences → Additional boards manager URLs*:
+   `https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json`,
+   rồi *Tools → Board → Boards Manager* cài `esp32`.
+2. Thư viện **PZEM004Tv30** (Library Manager). MQTT dùng `esp-mqtt` có sẵn trong core, không cần cài thêm.
 
-1. Tải và cài đặt **Arduino IDE** (phiên bản 2.x khuyến nghị) từ [arduino.cc](https://www.arduino.cc/en/software).
-2. Thêm hỗ trợ bo mạch ESP32:
-   - Vào **File** $\rightarrow$ **Preferences** $\rightarrow$ Dán URL sau vào ô *Additional boards manager URLs*:
-     `https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json`
-   - Vào **Tools** $\rightarrow$ **Board** $\rightarrow$ **Boards Manager...**, tìm kiếm `esp32` của Espressif Systems và nhấn **Install**.
-3. Cài đặt thư viện **ArduinoJson**:
-   - Vào **Sketch** $\rightarrow$ **Include Library** $\rightarrow$ **Manage Libraries...**
-   - Tìm kiếm `ArduinoJson` (tác giả Benoit Blanchon) và nhấn **Install** (hỗ trợ cả phiên bản v6 hoặc v7).
+## 2. Cấu hình bí mật (`secrets.h`, không commit)
 
----
-
-## 2. Cấu hình thông tin trước khi nạp
-
-Mở file `dormitory_meter_esp32.ino` trong Arduino IDE và chỉnh sửa các dòng đầu:
-
-```cpp
-// 1. Tên và mật khẩu WiFi
-const char* WIFI_SSID     = "TÊN_WIFI_CỦA_BẠN";
-const char* WIFI_PASSWORD = "MẬT_KHẨU_WIFI";
-
-// 2. URL máy chủ IoT Service
-// Lưu ý: Thay 192.168.1.15 bằng IP của máy tính chạy server IoT (xem bằng lệnh `ipconfig` trên Windows)
-// KHÔNG dùng localhost vì ESP32 là thiết bị ngoại vi độc lập!
-const char* SERVER_URL    = "http://192.168.1.15:8081/api/sdms/v1/iot/telemetry/hourly";
-
-// 3. Thông tin phòng
-const char* DEVICE_ID       = "ESP32-A205";
-const char* ROOM_CODE       = "A205";
-const char* BUILDING_CODE   = "A";
-const int   FLOOR_NUMBER    = 2;
-const int   OCCUPANTS_COUNT = 4;
-
-// 4. Chế độ kiểm tra nhanh:
-// TEST_MODE = true: Gửi mỗi 60 giây (để bạn xem kết quả trên MongoDB ngay)
-// TEST_MODE = false: Gửi mỗi 3600 giây (1 giờ chuẩn thực tế)
-#define TEST_MODE          true
-
-// SIMULATION_MODE = true: Tự động giả lập chỉ số thực tế (chưa cần cắm cảm biến)
-#define SIMULATION_MODE    true
+```bash
+cp secrets.example.h secrets.h
 ```
 
----
+Điền vào `secrets.h`:
 
-## 3. Các bước nạp code cho ESP32
+| Khóa | Giá trị |
+| --- | --- |
+| `IOT_WIFI_SSID`, `IOT_WIFI_PASSWORD` | Wi-Fi phòng |
+| `IOT_DEVICE_SECRET` | `IOT_DEVICE_KEY` của server (dùng cho HTTPS dự phòng) |
+| `IOT_TLS_ROOT_CA` | Root CA của `sdms-server.duckdns.org` (Let's Encrypt: ISRG Root X1) |
+| `IOT_MQTT_URI` | `mqtts://sdms-server.duckdns.org:8883` |
+| `IOT_MQTT_PASSWORD` | Mật khẩu từ `sudo deploy/mosquitto/manage-device.sh add <DEVICE_ID>` trên server; **để trống = chỉ gửi HTTPS như trước** |
 
-1. Cắm cáp Micro-USB/Type-C nối ESP32 vào cổng USB máy tính.
-2. Trong Arduino IDE:
-   - Chọn Board: **Tools** $\rightarrow$ **Board** $\rightarrow$ **esp32** $\rightarrow$ **ESP32 Dev Module** (hoặc board tương ứng bạn đang có).
-   - Chọn Cổng COM: **Tools** $\rightarrow$ **Port** $\rightarrow$ Chọn cổng COM của ESP32 (ví dụ: `COM3`, `COM4`...).
-   - Đặt Upload Speed: `921600` hoặc `115200`.
-3. Nhấn nút **Upload** (mũi tên hướng sang phải `->`) trên thanh công cụ:
-   - *Mẹo*: Nếu màn hình hiển thị `Connecting........_____.....`, hãy ấn giữ nút **BOOT** trên bo ESP32 1-2 giây rồi thả ra để ESP32 chuyển vào chế độ nạp flash.
-4. Nạp xong: Mở **Tools** $\rightarrow$ **Serial Monitor**, chọn tốc độ **115200 baud**. Bạn sẽ thấy log kết nối WiFi, đồng bộ giờ NTP và gửi dữ liệu thành công kèm phản hồi từ IoT Service!
+Thông tin phòng ở đầu `dormitory_meter_esp32.ino`: `DEVICE_ID` (phải trùng thiết bị đã đăng ký trong hệ thống và
+username MQTT), `ROOM_CODE`, `BUILDING_CODE`, `FLOOR_NUMBER`.
 
----
+Kênh gửi: `TRANSPORT_MODE`
 
-## 4. Đấu dây cảm biến thực tế (Khi triển khai phần cứng thật)
+| Giá trị | Hành vi |
+| --- | --- |
+| `MQTT_WITH_HTTPS_FALLBACK` (mặc định) | Gửi MQTT; không nhận ACK đúng hạn thì gửi HTTPS |
+| `MQTT_ONLY` | Chỉ MQTT; lỗi thì giữ trong hàng đợi và thử lại sau 60 giây |
+| `HTTP_ONLY` | Như firmware trước (quay về khi MQTT gặp sự cố) |
 
-Khi bạn muốn đo số liệu thực tế thay vì dùng chế độ giả lập (`#define SIMULATION_MODE false`):
+## 3. Nạp code
 
-| Thiết bị cảm biến | Chân cảm biến | Chân ESP32 | Ghi chú |
-| :--- | :--- | :--- | :--- |
-| **Công tơ điện PZEM-004T** | VCC | 5V | Nguồn nuôi công tơ |
-| | GND | GND | Nối mass chung |
-| | RX | GPIO17 (TX2) | Giao tiếp UART |
-| | TX | GPIO16 (RX2) | Giao tiếp UART |
-| **Cảm biến lưu lượng nước (YF-S201)** | Dây đỏ (5V) | 5V / VIN | Nguồn cấp |
-| | Dây đen (GND) | GND | Nối mass chung |
-| | Dây vàng (Signal) | GPIO18 | Chân nhận xung ngắt interrupt |
+1. *Tools → Board → ESP32 Dev Module*, chọn cổng COM. Nếu báo thiếu bộ nhớ chương trình, chọn
+   *Tools → Partition Scheme → Huge APP*.
+2. Nhấn **Upload** (nếu kẹt ở `Connecting...` thì giữ nút **BOOT** 1–2 giây).
+3. *Serial Monitor* 115200 baud: thấy `Kenh: MQTT + HTTPS du phong`, `[MQTT] Dang ket noi ...`, và mỗi giờ
+   `[ACK] ESP32_IOT_01-<seq> ACCEPTED`.
 
----
+Biên dịch bằng dòng lệnh (thư mục sketch phải trùng tên file `.ino`):
 
-## 5. Kiểm tra dữ liệu trong hệ thống
+```bash
+arduino-cli compile --fqbn esp32:esp32:esp32 dormitory_meter_esp32
+```
 
-1. **Tra cứu qua API trực tiếp của IoT Service**:
-   Dùng trình duyệt hoặc Postman gọi:
-   ```http
-   GET http://localhost:8081/api/sdms/v1/iot/telemetry/rooms/A205/recent
-   ```
-   Hệ thống sẽ trả về danh sách các bản ghi giờ mới nhất của phòng `A205` cho cả Điện và Nước.
+## 4. Đảm bảo không mất dữ liệu
 
-2. **Kiểm tra trong MongoDB**:
-   Mở MongoDB Compass hoặc terminal `mongosh`:
-   ```javascript
-   use smart_dormitory_management_system;
-   db.electricity_hourly_readings.find().sort({ recordedAt: -1 }).pretty();
-   db.water_hourly_readings.find().sort({ recordedAt: -1 }).pretty();
-   ```
+- **Hàng đợi Flash**: mọi bản ghi giờ (tối đa 24) và sự kiện sự cố (tối đa 4) được lưu Flash trước khi gửi, chỉ xóa
+  khi server xác nhận: ACK MQTT `ACCEPTED/DUPLICATE/REJECTED` hoặc HTTPS 2xx (400/404/409/422 coi như bị từ chối).
+  Đầy thì ghi đè bản cũ nhất.
+- **Chống trùng**: mỗi bản tin có `messageId = <DEVICE_ID>-<sequenceNumber>` (số thứ tự lưu Flash). Gửi lại qua MQTT
+  hay HTTPS đều được server xử lý đúng một lần.
+- **Mất điện giữa giờ**: mốc đầu giờ (chỉ số kWh, lít nước, thời điểm) lưu Flash mỗi giờ. Có điện lại **trong cùng giờ**
+  thì đo tiếp giờ đó (gắn cờ `DEVICE_RESTARTED`, AI không chấm giờ này). **Sang giờ khác** thì giờ bị gián đoạn không
+  gửi theo giờ; khi chốt hóa đơn server vẫn tính đủ kWh theo chỉ số cộng dồn của PZEM (công tơ vẫn đếm khi ESP32 tắt
+  nếu phòng còn điện). Nước dùng trong lúc ESP32 tắt không đo được.
+- **Online/offline**: broker phát `offline` (LWT) khi thiết bị mất kết nối ~90 giây; thiết bị báo `online` khi kết nối lại.
+
+## 5. Đấu dây
+
+| Thiết bị | Chân thiết bị | Chân ESP32 |
+| :--- | :--- | :--- |
+| **PZEM-004T v3** | VCC / GND | 5V / GND |
+| | RX | GPIO17 (TX2) |
+| | TX | GPIO16 (RX2) |
+| **YF-S201** | Đỏ / Đen | 5V / GND |
+| | Vàng (tín hiệu) | GPIO27 |
+| LED trạng thái | | GPIO2 |
