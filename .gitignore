@@ -7,3 +7,8 @@ esp32/secrets.h
 .env
 .env.*
 !.env.example
+
+# Mosquitto: tài khoản và chứng chỉ thật chỉ nằm trên máy chủ
+deploy/mosquitto/passwd
+deploy/mosquitto/certs/
+deploy/mosquitto/conf.d/tls.conf

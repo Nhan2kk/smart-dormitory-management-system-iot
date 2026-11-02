@@ -1,0 +1,13 @@
+# Quyền topic. %u = username đăng nhập broker = deviceId của thiết bị.
+
+# Backend: đọc bản tin và trạng thái của mọi thiết bị, gửi ACK.
+user sdms-backend
+topic read sdms/v1/devices/+/up/+
+topic read sdms/v1/devices/+/status
+topic write sdms/v1/devices/+/ack
+
+# Thiết bị: chỉ gửi vào topic của chính mình, chỉ đọc ACK của chính mình.
+# Không có quyền ghi ack (không giả ACK được) và không đọc/ghi topic thiết bị khác.
+pattern write sdms/v1/devices/%u/up/+
+pattern write sdms/v1/devices/%u/status
+pattern read sdms/v1/devices/%u/ack

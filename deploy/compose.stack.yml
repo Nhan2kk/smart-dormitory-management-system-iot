@@ -143,6 +143,45 @@ services:
         cache-max-size: 5m
         cache-max-file: "3"
 
+  mosquitto:
+    networks:
+      - sdms-internal
+    image: eclipse-mosquitto:2.0.20
+    restart: unless-stopped
+    # Chạy thẳng bằng user mosquitto: không cần quyền root/setuid nên bỏ được mọi capability.
+    user: "1883:1883"
+    ports:
+      # Chỉ listener TLS cho thiết bị ra ngoài; listener 1883 cho Backend chỉ trong mạng sdms-internal.
+      - "${MQTT_TLS_PORT:-8883}:8883"
+    volumes:
+      - ./mosquitto:/mosquitto/config:ro
+      - ./mosquitto/certs:/mosquitto/certs:ro
+      - mosquitto-data:/mosquitto/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,mode=1777
+    mem_limit: 128m
+    cpus: 0.25
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 1883"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+    logging:
+      driver: fluentd
+      options:
+        fluentd-address: "127.0.0.1:${OBSERVABILITY_FORWARD_PORT:-24224}"
+        fluentd-async: "true"
+        fluentd-buffer-limit: "4096"
+        fluentd-write-timeout: "1s"
+        tag: mosquitto.server
+        mode: non-blocking
+        max-buffer-size: 1m
+
   redis-log-collector:
     networks:
       - sdms-internal
@@ -177,5 +216,6 @@ networks:
     driver: bridge
 
 volumes:
+  mosquitto-data:
   redis-log-buffer:
   ai-model-store:
