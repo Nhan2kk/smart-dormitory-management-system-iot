@@ -331,7 +331,7 @@ public class TelemetryService {
             label = anomaly("OVERLOAD", 0.95,
                     String.format("CẢNH BÁO QUÁ TẢI: Công suất đỉnh đạt %.1fW vượt ngưỡng 2200W!", peakPower), anomalies);
         } else if (minVoltage > 0 && minVoltage < 190.0) {
-            label = anomaly("VOLTAGE_DROP", 0.70,
+            label = anomaly("VOLTAGE_DROP", 0.75,
                     String.format("CẢNH BÁO SỤT ÁP: Điện áp thấp nhất %.1fV dưới ngưỡng an toàn 190V!", minVoltage), anomalies);
         } else if (room.getOccupantsCount() > 0 && consumption == 0.0 && avgPower == 0.0) {
             label = new AnomalyMeta("ZERO_CONSUMPTION", 0.40, "Phòng có người nhưng không phát sinh điện năng trong 1 giờ.");

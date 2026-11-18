@@ -122,7 +122,7 @@ public class IotRiskRuleEngineService {
         }
 
         if (minVoltage > 0 && minVoltage < voltageMinDrop) {
-            findings.warning(0.70, "VOLTAGE_DROP", String.format(
+            findings.warning(0.75, "VOLTAGE_DROP", String.format(
                     "Sụt áp lưới điện: Điện áp thấp nhất %.1fV < %.1fV", minVoltage, voltageMinDrop));
         } else if (avgVoltage > voltageMaxSpike) {
             findings.warning(0.80, "VOLTAGE_SPIKE", String.format(
